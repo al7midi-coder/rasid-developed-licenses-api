@@ -1,3 +1,4 @@
+import { diagCenterReachRoutes } from './routes/diag-center-reach.js';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
@@ -71,6 +72,7 @@ await app.register(governanceRoutes, { prefix: '/api/v1/developed-licenses/gover
 await app.register(encroachmentRoutes, { prefix: '/api/v1/developed-licenses/encroachments' });
 await app.register(coordinationRoutes, { prefix: '/api/v1/coordination' });
 await app.register(coordinationPublicRoutes, { prefix: '/api/v1/public/coordination' });
+await app.register(diagCenterReachRoutes, { prefix: '/api/v1/diag' });
 startAffiliatedSheetBackgroundSync();
 app.get('/ready', async () => {
   const result = await pool.query(`SELECT to_regnamespace('developed_licenses') IS NOT NULL schema_exists,to_regclass('developed_licenses.schema_migrations') IS NOT NULL schema_migrations,to_regclass('developed_licenses.sources') IS NOT NULL sources,to_regclass('developed_licenses.import_batches') IS NOT NULL import_batches,to_regclass('developed_licenses.source_licenses') IS NOT NULL source_licenses,to_regclass('developed_licenses.licenses') IS NOT NULL licenses,to_regclass('developed_licenses.status_history') IS NOT NULL status_history,to_regclass('developed_licenses.closure_events') IS NOT NULL closure_events,to_regclass('developed_licenses.analysis_results') IS NOT NULL analysis_results,to_regclass('developed_licenses.collector_jobs') IS NOT NULL collector_jobs,to_regclass('developed_licenses.sync_runs') IS NOT NULL sync_runs,to_regclass('developed_licenses.sync_map') IS NOT NULL sync_map,to_regclass('developed_licenses.sync_events') IS NOT NULL sync_events,to_regclass('developed_licenses.manual_classification_overrides') IS NOT NULL manual_classification_overrides`);
