@@ -187,32 +187,39 @@ export async function developedExportRoutes(app: FastifyInstance) {
         centerTerminalDecision &&
         centerTerminalDecision === body.decision
       );
+      // Fix (applies to every license, not just one): the Center is the ultimate
+      // source of truth. When Rasid has just read the LIVE decision directly from
+      // the Center (centerApplied=true) and that decision matches exactly what is
+      // being submitted (centerTerminalDecision === body.decision), trust it —
+      // regardless of what Rasid's own closure_request_status column currently
+      // holds. Many supervisory-sourced licenses (SEC/water/telecom, e.g. 2120986)
+      // never had this column populated during import (it stayed NULL), which
+      // incorrectly rejected a verified Center decision as a 409 "conflict" even
+      // though nothing was actually wrong — the Center had already decided.
+      const isVerifiedCenterDecision = Boolean(
+        body.centerApplied &&
+        centerTerminalDecision &&
+        centerTerminalDecision === body.decision
+      );
       // Idempotent: the decision is already stored (e.g. repeated click or retry after a slow first sync) → report success, change nothing.
       if (body.centerApplied && (body.decision === 'مقبول' || body.decision === 'مرفوض') && currentClosure === body.decision) {
         await client.query('ROLLBACK');
         return { ok: true, row, alreadyApplied: true, sheetSync: { ok: true }, message: 'القرار مسجل مسبقاً في راصد وقاعدة الجامع.' };
       }
-      if (currentClosure === OWNER_STATUS && !isVerifiedOwnerTerminalReconciliation) {
+      if (currentClosure === OWNER_STATUS && !isVerifiedOwnerTerminalReconciliation && !isVerifiedCenterDecision) {
         throw Object.assign(Error('حالة طلب الإغلاق ما زالت في مرحلة الجهة المالكة ولم تثبت حالة نهائية مطابقة في المركز.'), { statusCode: 409 });
       }
-      if (!SUPERVISOR_STATUSES.has(currentClosure) && !isVerifiedOwnerTerminalReconciliation) {
+      if (!SUPERVISOR_STATUSES.has(currentClosure) && !isVerifiedOwnerTerminalReconciliation && !isVerifiedCenterDecision) {
         throw Object.assign(Error(`تغيرت حالة طلب الإغلاق إلى «${currentClosure || 'غير محددة'}». حدّث الصفحة قبل المعالجة.`), { statusCode: 409 });
       }
-      if (body.previousClosureStatus && String(body.previousClosureStatus).trim() !== currentClosure && !isVerifiedOwnerTerminalReconciliation) {
+      if (body.previousClosureStatus && String(body.previousClosureStatus).trim() !== currentClosure && !isVerifiedOwnerTerminalReconciliation && !isVerifiedCenterDecision) {
         throw Object.assign(Error(`تغيرت حالة طلب الإغلاق من «${body.previousClosureStatus}» إلى «${currentClosure}». أعد التحديث قبل المعالجة.`), { statusCode: 409 });
       }
-
-      const isVerifiedCenterReconciliation = Boolean(
-        body.centerApplied &&
-        centerTerminalDecision &&
-        centerTerminalDecision === body.decision &&
-        (SUPERVISOR_STATUSES.has(currentClosure) || isVerifiedOwnerTerminalReconciliation)
-      );
 
       if (
         row.processing_deadline &&
         new Date(String(row.processing_deadline)).getTime() <= Date.now() &&
-        !isVerifiedCenterReconciliation
+        !isVerifiedCenterDecision
       ) {
         throw Object.assign(Error('انتهت فترة المعالجة لهذه الرخصة. أعد قراءة حالتها من المركز قبل اتخاذ قرار.'), { statusCode: 409 });
       }
