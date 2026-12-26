@@ -13,6 +13,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: npm ci
-      - run: npm run build
-      - run: npx --no-install vitest run src/routes/madar-gateway.test.ts
+      - run: node scripts/prepare-madar-fixture.mjs
+      - run: npm install --prefix dist-madar-fixture --no-audit --no-fund
+      - run: npm run --prefix dist-madar-fixture build
+      - run: npm run --prefix dist-madar-fixture test

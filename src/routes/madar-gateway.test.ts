@@ -21,9 +21,13 @@ describe('isolated MADAR synthetic gateway',()=>{
       const missing=await app.inject({method:'POST',url,headers,payload:{permit_number:'9999'}});
       expect(missing.json().permit).toBeNull();
       expect((await app.inject({method:'POST',url,headers,payload:{permit_number:'1001',extra:true}})).statusCode).toBe(400);
+      // Unsupported route checked in separate off instance below; quota isolated.
       for(let i=0;i<27;i++)expect((await app.inject({url:prefix+'/health',headers})).statusCode).toBe(200);
       expect((await app.inject({url:prefix+'/health',headers})).statusCode).toBe(429);
-      expect((await app.inject({method:'POST',url:prefix+'/close',headers})).statusCode).toBe(404);
+      const isolated=Fastify();
+      try { await isolated.register(madarGateway,{prefix});
+        expect((await isolated.inject({method:'POST',url:prefix+'/close',headers})).statusCode).toBe(404);
+      } finally { await isolated.close(); }
     }finally{
       await app.close();await off.close();
       if(oldMode===undefined)delete process.env.MADAR_GATEWAY_MODE;else process.env.MADAR_GATEWAY_MODE=oldMode;
