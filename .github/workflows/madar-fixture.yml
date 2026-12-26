@@ -1,0 +1,18 @@
+name: MADAR isolated fixture checks
+on:
+  push:
+    branches: [integration/madar-staging]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fixture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm run build
+      - run: npx --no-install vitest run src/routes/madar-gateway.test.ts

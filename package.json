@@ -10,7 +10,8 @@
     "migrate": "tsx src/db/migrate.ts",
     "import:csv": "tsx src/import-csv.ts",
     "import:google-sheet": "tsx src/import-google-sheet.ts",
-    "test": "vitest run"
+    "test": "vitest run",
+    "start:madar-fixture": "node dist/madar-staging-server.js"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.1",

@@ -6,3 +6,6 @@ WBS: branch created; synthetic route and tests authored; build/test pending; iso
 
 ## 0.2 contract alignment
 Synthetic lookup POST /api/v1/madar-staging/v1/rasid/permit/lookup accepts only permit_number, returns developed_rows_v1. This is a read operation despite POST. MADAR client must use this exact prefixed route for this host. No live data. Build and tests pending.
+
+## 0.3 superseding isolation decision
+The fixture route is removed from the normal index. Its own entrypoint, `npm run start:madar-fixture` after build, binds loopback:8766 only and does not import database/config/migrations or background sync. Configure independent TLS termination for a remote staging test only after approval. The original API is not used. Test uses actual prefixed path, valid/invalid/missing requests, unauthorized, quota and blocked writes. Rate limit is process-local, not production-grade. No deployment. CI pending.
