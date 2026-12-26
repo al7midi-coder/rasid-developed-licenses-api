@@ -15,6 +15,11 @@ export async function madarGateway(app: FastifyInstance) {
     if (++count > 30) return reply.code(429).send({ok:false});
   });
   app.get('/health', async () => ({ok:true,mode:'synthetic',version:'1',productionData:false}));
+  app.post('/v1/rasid/permit/lookup', {bodyLimit:512}, async (req, reply) => {
+    const body = req.body as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Object.keys(body).length !== 1 || typeof body.permit_number !== 'string' || !/^[0-9]{1,120}$/.test(body.permit_number)) return reply.code(400).send({status:'error',error_code:'invalid_request'});
+    return {status:'ok',source:'RASID_STAGING_FIXTURE',schema:'developed_rows_v1',permit:body.permit_number === '1001' ? {id:'1001',department:'TEST',internal_status:'تحت الإجراء',closure_request_status:'مغلق أوليًا'} : null};
+  });
   app.get('/licenses', async () => ({mode:'synthetic',rows:[
     {license_number:'TEST-001',department:'TEST',internal_status:'تحت الإجراء',closure_request_status:'تحت معالجة الجهة المشرفة'},
     {license_number:'TEST-002',department:'TEST',internal_status:'مقبول',closure_request_status:'مغلق'}
