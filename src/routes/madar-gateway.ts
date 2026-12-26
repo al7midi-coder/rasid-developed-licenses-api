@@ -1,0 +1,22 @@
+import type { FastifyInstance } from 'fastify';
+import { timingSafeEqual, createHash } from 'node:crypto';
+
+export async function madarGateway(app: FastifyInstance) {
+  const token = process.env.MADAR_STAGING_TOKEN || '';
+  const enabled = process.env.MADAR_GATEWAY_MODE === 'synthetic' && /^[a-f0-9]{64}$/.test(token);
+  const digest = (s: string) => createHash('sha256').update(s).digest();
+  let windowStart = Date.now(), count = 0;
+  app.addHook('onRequest', async (req, reply) => {
+    reply.header('cache-control', 'no-store');
+    if (!enabled) return reply.code(503).send({ok:false});
+    const auth = req.headers.authorization || '';
+    if (!timingSafeEqual(digest(auth), digest('Bearer '+token))) return reply.code(401).send({ok:false});
+    if (Date.now()-windowStart >= 60000) { windowStart=Date.now(); count=0; }
+    if (++count > 30) return reply.code(429).send({ok:false});
+  });
+  app.get('/health', async () => ({ok:true,mode:'synthetic',version:'1',productionData:false}));
+  app.get('/licenses', async () => ({mode:'synthetic',rows:[
+    {license_number:'TEST-001',department:'TEST',internal_status:'تحت الإجراء',closure_request_status:'تحت معالجة الجهة المشرفة'},
+    {license_number:'TEST-002',department:'TEST',internal_status:'مقبول',closure_request_status:'مغلق'}
+  ]}));
+}

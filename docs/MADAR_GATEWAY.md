@@ -1,0 +1,5 @@
+# RASID–MADAR gateway / staging 0.1
+2026-12-26. Synthetic fixtures only. Disabled by default. No database access, no write routes, no production deployment.
+Enable only in isolated test process: MADAR_GATEWAY_MODE=synthetic, MADAR_STAGING_TOKEN=64 random lowercase hex characters. Never commit tokens. GET /api/v1/madar-staging/health and /licenses use Bearer authentication. Per-process 30 authenticated requests/minute, not a distributed quota.
+OBS: owner approves; Rasid API maintainer reviews; MADAR consumes; QA verifies.
+WBS: branch created; synthetic route and tests authored; build/test pending; isolated deployment pending; scoped read-only DB account and authorized data review pending; live integration pending. Existing app authentication must be independently reviewed (global GET bypass and origin-based write bypass). Do not deploy this branch to production. Existing app startup runs migrations and background sync: use standalone Fastify test harness, not production credentials. Cloudflare migration separate; retain HTTP contract.
