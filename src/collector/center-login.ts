@@ -21,7 +21,10 @@ const clean = (v: unknown) => String(v ?? '').trim();
 
 // ---- functions evaluated inside the Center page (same bodies as center_login_patch.js) ----
 
-function pagePost_(path: string, headers: Record<string, string>, body: unknown) {
+// page.evaluate() only forwards a single argument to the page function, so every call site
+// below packs its inputs into one object instead of passing them positionally.
+function pagePost_(args: { path: string; headers: Record<string, string>; body: unknown }) {
+  const { path, headers, body } = args;
   return fetch('https://es.ripc.gov.sa/gateway/idm-main-be' + path, {
     method: 'POST', credentials: 'include',
     headers: Object.assign({ 'Accept': 'application/json, text/plain, */*', 'Content-Type': 'application/json' }, headers || {}),
@@ -30,7 +33,8 @@ function pagePost_(path: string, headers: Record<string, string>, body: unknown)
     .catch((e: any) => ({ status: 0, json: null, error: String(e?.message || e) }));
 }
 
-function pageWriteSession_(token: string, refresh: string) {
+function pageWriteSession_(args: { token: string; refresh: string }) {
+  const { token, refresh } = args;
   try {
     const b64 = (s: string) => { s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; return decodeURIComponent(escape(atob(s))); };
     const payload = JSON.parse(b64(token.split('.')[1] || ''));
@@ -70,7 +74,7 @@ const msgOf = (r: any) => clean(r?.json?.msgArabic || r?.json?.msgEnglish || r?.
 async function finish_(page: any, res: any) {
   const token = clean(res?.json?.token), refresh = clean(res?.json?.refreshToken);
   if (!token) return { ok: false, step: 'error', error: 'لم يُرجع المركز جلسة صالحة.' };
-  const w = await page.evaluate(pageWriteSession_, token, refresh);
+  const w = await page.evaluate(pageWriteSession_, { token, refresh });
   if (!w?.ok) return { ok: false, step: 'error', error: 'تعذر حفظ جلسة المركز: ' + (w?.error || '?') };
   pending = null;
   return { ok: true, step: 'connected', expiresAt: w.exp };
@@ -88,7 +92,7 @@ export async function passwordStart_(username: string, password: string) {
   if (!/^\d{10}$/.test(username)) return { ok: false, step: 'error', error: 'رقم الهوية يجب أن يكون 10 أرقام.' };
   if (!password) return { ok: false, step: 'error', error: 'أدخل كلمة المرور.' };
   const page = await getCenterPage();
-  const r = await page.evaluate(pagePost_, '/otp/login', {}, { username, password });
+  const r = await page.evaluate(pagePost_, { path: '/otp/login', headers: {}, body: { username, password } });
   if (r?.status === 200 && r.json?.tempPassword) {
     pending = { kind: 'otp', username, tempPassword: r.json.tempPassword, expiresAt: Date.now() + Number(r.json.expireInMilliseconds || 180000) };
     return { ok: true, step: 'otp_sent', expiresInMs: Number(r.json.expireInMilliseconds || 180000) };
@@ -102,7 +106,7 @@ export async function otpVerify_(otp: string) {
   if (!pending || pending.kind !== 'otp') return { ok: false, step: 'error', error: 'ابدأ الدخول من جديد.' };
   if (Date.now() > pending.expiresAt + 5000) { pending = null; return { ok: false, step: 'expired', error: 'انتهت صلاحية الرمز. ابدأ من جديد.' }; }
   const page = await getCenterPage();
-  const r = await page.evaluate(pagePost_, '/auth/login', { 'LOGIN_TYPE': 'OTP', 'X-OTPV': otp }, { username: pending.username, password: pending.tempPassword });
+  const r = await page.evaluate(pagePost_, { path: '/auth/login', headers: { 'LOGIN_TYPE': 'OTP', 'X-OTPV': otp }, body: { username: pending.username, password: pending.tempPassword } });
   if (r?.status === 200 && r.json?.token) return finish_(page, r);
   return { ok: false, step: 'otp_error', error: msgOf(r) || 'رمز التحقق غير صحيح.' };
 }
@@ -111,7 +115,7 @@ export async function nafathStart_(id: string) {
   id = clean(id);
   if (!/^\d{10}$/.test(id)) return { ok: false, step: 'error', error: 'رقم الهوية يجب أن يكون 10 أرقام.' };
   const page = await getCenterPage();
-  const r = await page.evaluate(pagePost_, '/nafath/send-auth-request', {}, { id });
+  const r = await page.evaluate(pagePost_, { path: '/nafath/send-auth-request', headers: {}, body: { id } });
   if (r?.status === 200 && r.json?.transId) {
     const ttl = Number(r.json.timeToExpireInSeconds || 120) * 1000;
     pending = { kind: 'nafath', username: id, transId: r.json.transId, expiresAt: Date.now() + ttl };
@@ -124,7 +128,7 @@ export async function nafathCheck_() {
   if (!pending || pending.kind !== 'nafath') return { ok: false, step: 'error', error: 'ابدأ الدخول من جديد.' };
   if (Date.now() > pending.expiresAt + 5000) { pending = null; return { ok: false, step: 'expired', error: 'انتهت مهلة نفاذ. ابدأ من جديد.' }; }
   const page = await getCenterPage();
-  const r = await page.evaluate(pagePost_, '/auth/login', { 'LOGIN_TYPE': 'NAFATH' }, { username: pending.username, password: pending.transId });
+  const r = await page.evaluate(pagePost_, { path: '/auth/login', headers: { 'LOGIN_TYPE': 'NAFATH' }, body: { username: pending.username, password: pending.transId } });
   if (r?.status === 200 && r.json?.token) return finish_(page, r);
   const m = msgOf(r);
   if (r?.status === 400 && /in progress|قيد|جارى|جاري|انتظار/i.test(m)) return { ok: true, step: 'pending', remainingMs: Math.max(0, pending.expiresAt - Date.now()) };
