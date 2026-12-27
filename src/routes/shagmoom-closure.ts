@@ -52,8 +52,22 @@ async function readFlow(flowId: string) {
 }
 // Only files seen in a review can be downloaded, so the route is not an open door to the Center's file store.
 const known = new Set<string>();
+type Live = Awaited<ReturnType<typeof readFlow>>;
+type Opinion = { recommendation: Decision; finding: string; confidence?: number };
+// The latest review of each licence, and what the agent told the owner about it before the owner decided.
+const reviews = new Map<string, { at: number; view: Live; opinion?: Opinion; imageCodes: string[] }>();
+const keyOf = (n: string) => n.replace(/^0+/, '');
+/** The photos to send the owner, numbered as they appear in the request. Refuses a photo of another licence. */
+function photos(view: Live, wanted: string[], finding = '') {
+  return wanted.map(code => {
+    const f = view.files.find(x => x.code === code);
+    if (!f) throw fail('إحدى الصور لا تخص هذه الرخصة. راجعها من جديد.', 400);
+    const label = `${f.kindLabel} - ${view.files.filter(x => x.kind === f.kind).indexOf(f) + 1}`;
+    return { code, download: `GET /files/${code}`, caption: `الرخصة ${view.licenseNumber} (${label})${finding ? `: ${finding}` : ''}` };
+  });
+}
 
-type Pending = { id: string; licenseNumber: string; flowId: string; decision: Decision; reason: string; note: string; imageCodes: string[]; opinion?: { recommendation: Decision; finding: string; confidence?: number }; status: string; at: number; state: 'awaiting_confirm' | 'executing' | 'done' | 'failed' | 'unknown' | 'cancelled'; prompt: string; warning?: string };
+type Pending = { id: string; licenseNumber: string; flowId: string; decision: Decision; reason: string; note: string; imageCodes: string[]; opinion?: Opinion; images: ReturnType<typeof photos>; status: string; at: number; state: 'awaiting_confirm' | 'executing' | 'done' | 'failed' | 'unknown' | 'cancelled'; prompt: string; warning?: string };
 const decisions = new Map<string, Pending>();
 // Kept in memory only, so a restart locks again. Fixed length: using it does not extend it.
 let unlockedUntil = 0;
@@ -62,7 +76,7 @@ const unlocked = () => Date.now() < unlockedUntil;
 export const decisionAccess = () => !config.SHAGMOOM_DECISION_PIN ? { decisions: 'disabled', unlockedUntil: null } : unlocked() ? { decisions: 'open', unlockedUntil } : { decisions: 'pin_required', unlockedUntil: null };
 let busy = false, wrongPins: number[] = [];
 const PENDING_MS = 10 * 60 * 1000, LOCK_MS = 60 * 60 * 1000;
-const show = (d: Pending) => ({ ok: !['failed', 'unknown'].includes(d.state), decisionId: d.id, licenseNumber: d.licenseNumber, decision: d.decision, reason: d.reason || null, state: d.state, centerStatus: d.status, prompt: d.prompt, warning: d.warning ?? null });
+const show = (d: Pending) => ({ ok: !['failed', 'unknown'].includes(d.state), decisionId: d.id, licenseNumber: d.licenseNumber, decision: d.decision, reason: d.reason || null, state: d.state, centerStatus: d.status, prompt: d.prompt, images: d.state === 'awaiting_confirm' ? d.images : [], warning: d.warning ?? null });
 
 function checkPin(pin: string) {
   const now = Date.now(); wrongPins = wrongPins.filter(t => now - t < LOCK_MS);
@@ -125,7 +139,23 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     const { licenseNumber } = parse(z.object({ licenseNumber: licenseNo }).strict(), request.body);
     await requireCenter(); await audit('closure.review', licenseNumber);
     const v = await readLive(licenseNumber);
+    for (const [k, x] of reviews) if (Date.now() - x.at > 24 * 60 * 60 * 1000) reviews.delete(k);
+    reviews.set(keyOf(licenseNumber), { at: Date.now(), view: v, imageCodes: [] });
     return { ok: true, ...v, canDecide: SUPERVISOR.test(v.status), ...decisionAccess() };
+  });
+
+  // The agent's view goes to the owner here, before the decision, so accuracy is measured honestly.
+  // A defect is never reported without the photo that shows it.
+  app.post('/opinion', async request => {
+    const b = parse(z.object({ licenseNumber: licenseNo, recommendation: z.enum(['accept', 'return']), finding: z.string().trim().max(500).default(''), confidence: z.number().min(0).max(1).optional(), imageCodes: codes }).strict(), request.body);
+    const x = reviews.get(keyOf(b.licenseNumber));
+    if (!x) throw fail('راجع الرخصة أولًا.', 409);
+    if (b.recommendation === 'return' && (b.finding.length < 3 || !b.imageCodes.length)) throw fail('اذكر الملاحظة وأرفق الصورة التي تظهر فيها.', 400);
+    const images = photos(x.view, b.imageCodes, b.finding);
+    await audit('closure.opinion', `${b.licenseNumber}:${b.recommendation}`);
+    x.opinion = { recommendation: b.recommendation, finding: b.finding, confidence: b.confidence }; x.imageCodes = b.imageCodes;
+    const sure = b.confidence === undefined ? '' : ` (ثقتي ${Math.round(b.confidence * 100)}%)`;
+    return { ok: true, images, prompt: b.recommendation === 'return' ? `لاحظت في الرخصة ${b.licenseNumber}: ${b.finding}${sure}.\nرأيي: إعادة الطلب. وش قرارك؟ قبول أو إعادة؟` : `راجعت صور الرخصة ${b.licenseNumber} ولم ألاحظ عيبًا${sure}.\nرأيي: القبول. وش قرارك؟ قبول أو إعادة؟` };
   });
 
   app.get('/files/:code', async (request, reply) => {
@@ -152,18 +182,20 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
 
   app.post('/decision/prepare', async request => {
     const b = parse(z.object({
-      licenseNumber: licenseNo, decision: z.enum(['accept', 'return']), reason: z.string().trim().max(500).default(''), note: z.string().trim().max(1000).default(''), imageCodes: codes,
-      opinion: z.object({ recommendation: z.enum(['accept', 'return']), finding: z.string().trim().max(1000), confidence: z.number().min(0).max(1).optional() }).strict().optional()
+      licenseNumber: licenseNo, decision: z.enum(['accept', 'return']), reason: z.string().trim().max(500).default(''), note: z.string().trim().max(1000).default(''), imageCodes: codes
     }).strict(), request.body);
     if (!config.SHAGMOOM_DECISION_PIN) throw fail('القبول والإعادة مقفلة. يلزم أن يضع المالك SHAGMOOM_DECISION_PIN في إعدادات الخادم.', 403);
     if (b.decision === 'return' && b.reason.length < 3) return { ok: true, state: 'input_required', fields: ['reason'], prompt: 'وش سبب الإعادة؟ سيظهر للمقاول.' };
     await requireCenter();
     const v = await readLive(b.licenseNumber);
     if (!SUPERVISOR.test(v.status)) return { ok: false, state: 'not_allowed', centerStatus: v.status, prompt: `حالة الرخصة ${b.licenseNumber} «${v.status || 'غير محددة'}»، وليست تحت معالجة الجهة المشرفة. لم يُنفذ شيء.` };
+    const seen = reviews.get(keyOf(b.licenseNumber)), told = seen?.view.flowId === v.flowId ? seen : undefined;
+    const imageCodes = b.imageCodes.length ? b.imageCodes : told?.imageCodes ?? [];
+    const images = photos(v, imageCodes, b.decision === 'return' ? b.reason : '');
     await audit('closure.prepare', `${b.licenseNumber}:${b.decision}`);
     for (const [id, d] of decisions) if (d.state === 'awaiting_confirm' ? d.licenseNumber === b.licenseNumber || Date.now() - d.at > PENDING_MS : Date.now() - d.at > 24 * LOCK_MS) decisions.delete(id);
     const place = [v.details['اسم المقاول'], v.details['اسم الشارع']].filter(Boolean).join('، ');
-    const d: Pending = { id: randomUUID(), ...b, flowId: v.flowId, status: v.status, at: Date.now(), state: 'awaiting_confirm', prompt: `الرخصة ${b.licenseNumber}${place ? ` (${place})` : ''}\nالقرار: ${b.decision === 'accept' ? 'قبول وإغلاق' : 'إعادة للمقاول'}${b.reason && b.decision === 'return' ? `\nالسبب: ${b.reason}` : ''}\n${unlocked() ? 'أنفذ؟ (نعم / لا)' : 'للتنفيذ أرسل رمزك السري. يبقى مفتوحًا 8 ساعات.'} لا يمكن التراجع بعد التنفيذ.` };
+    const d: Pending = { id: randomUUID(), ...b, imageCodes, images, opinion: told?.opinion, flowId: v.flowId, status: v.status, at: Date.now(), state: 'awaiting_confirm', prompt: `الرخصة ${b.licenseNumber}${place ? ` (${place})` : ''}\nالقرار: ${b.decision === 'accept' ? 'قبول وإغلاق' : 'إعادة للمقاول'}${b.reason && b.decision === 'return' ? `\nالسبب: ${b.reason}` : ''}\n${unlocked() ? 'أنفذ؟ (نعم / لا)' : 'للتنفيذ أرسل رمزك السري. يبقى مفتوحًا 8 ساعات.'} لا يمكن التراجع بعد التنفيذ.` };
     decisions.set(d.id, d);
     return { ...show(d), pinRequired: !unlocked(), expiresInMs: PENDING_MS };
   });

@@ -48,14 +48,17 @@
 | الطلب | الجسم | الرد |
 |---|---|---|
 | `POST /review` | `{"licenseNumber"}` | الحالة الحية من المركز، التفاصيل، السجل، `files[]`، و`canDecide` |
+| `POST /opinion` | `{"licenseNumber","recommendation":"accept\|return","finding","confidence","imageCodes"}` | `prompt` و`images[]` لإرسالها للمالك |
 | `GET /files/:code` | | الصورة أو ملف PDF نفسه (بعد `review`) |
 | `POST /unlock` | `{"pin"}` | يفتح القبول والإعادة 8 ساعات |
 | `POST /lock` | | يقفلها فورًا |
-| `POST /decision/prepare` | `{"licenseNumber","decision":"accept\|return","reason","note","imageCodes","opinion":{"recommendation","finding","confidence"}}` | `decisionId` و`prompt` فيه ملخص القرار |
+| `POST /decision/prepare` | `{"licenseNumber","decision":"accept\|return","reason","note","imageCodes"}` | `decisionId` و`prompt` فيه ملخص القرار |
 | `POST /decision/confirm` | `{"decisionId"}` (ومعه `pin` إذا كانت مقفلة) | `executing` |
 | `GET /decision/:id` | | `done` أو `failed` أو `unknown`؛ استعلم كل 3 ثوانٍ |
 | `POST /decision/:id/cancel` | | `cancelled` |
 
+- **صورة الملاحظة تُرسل للمالك دائمًا.** `opinion` يرفض التوصية بالإعادة بلا صورة. نزّل كل عنصر في `images` من `download` وأرسله في الواتساب مع `caption`، ثم أرسل `prompt`. إذا زادت الصورة عن 5 MB فصغّرها قبل الإرسال.
+- إذا اختار المالك صورة مختلفة فأرسل رمزها في `imageCodes` مع `prepare`؛ وإلا تُستخدم صور `opinion`.
 - القرار متاح فقط للرخص «تحت معالجة الجهة المشرفة». `reason` إلزامي للإعادة ويظهر للمقاول.
 - `prepare` لا ينفذ شيئًا. `confirm` يُرسل فقط بعد موافقة صريحة من المالك على هذا القرار نفسه.
 - الرمز السري `SHAGMOOM_DECISION_PIN` (6–12 رقمًا) يُطلب مرة واحدة ويبقى مفتوحًا 8 ساعات من إدخاله، ولا يتمدد بالاستخدام. إعادة تشغيل الخادم تقفله. `pinRequired` و`GET /status` يبيّنان الحاجة إليه.
@@ -66,7 +69,7 @@
 
 ## التعلم من قرارات المالك
 
-كل قرار ينجح يُحفظ تلقائيًا مع السبب والملاحظة والصور و`opinion`. أرسل `opinion` دائمًا قبل القرار، فبه تُقاس الدقة.
+كل قرار ينجح يُحفظ تلقائيًا مع السبب والملاحظة والصور ورأي شغموم. استدعِ `opinion` دائمًا قبل القرار، فبه تُقاس الدقة.
 
 | الطلب | الوظيفة |
 |---|---|
@@ -76,5 +79,5 @@
 | `GET /lessons/accuracy` | نسبة تطابق رأي شغموم مع المالك (الكل وآخر 100) وعدد العيوب التي فاتته وأكثر أسباب الإعادة |
 | `POST /lessons/import` `{"page":0}` | قراءة الإعادات السابقة وأسبابها من المركز، صفحة كل مرة حتى `nextPage: null` |
 
-الترتيب المقترح في مدار: `review` ← تنزيل صور `after` ← اختيار أمثلة مشابهة من `lessons` ← سؤال نموذج الرؤية ← عرض الرأي والصورة على المالك ← `prepare` برأي المالك ← «نعم» ← `confirm`.
+الترتيب المقترح في مدار: `review` ← تنزيل صور `after` ← اختيار أمثلة مشابهة من `lessons` ← سؤال نموذج الرؤية ← `opinion` ← إرسال الصورة والرأي للمالك ← `prepare` برأي المالك ← «نعم» ← `confirm`.
 الاستيراد يشمل الإعادات فقط، لأن قائمة المركز لا تميز القبول اليدوي من التلقائي.
