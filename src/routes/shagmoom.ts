@@ -65,7 +65,34 @@ async function centerStatus() {
   return { connected: Boolean(r?.connected), expiresAt: r?.connected ? Number(r.expiresAt) || null : null };
 }
 async function requireCenter() {
-  if (!(await centerStatus()).connected) throw fail('المركز غير متصل. يلزم أن يسجّل المالك دخول المركز من راصد (المتصفح الداخلي) أولًا.', 409);
+  if (!(await centerStatus()).connected) throw fail('المركز غير متصل. ابدأ الدخول من /login أولًا.', 409);
+  // The Center page still shows its login screen for a few seconds after a login, and fetches read that as "not signed in".
+  const settle = loggedInAt + 12000 - Date.now();
+  if (settle > 0) await new Promise(r => setTimeout(r, settle));
+}
+
+// Login conversation. Every reply says what to do next (`step`, `next`) and carries a sentence to show the owner (`prompt`).
+// Credentials are passed on to the Center once: never stored, audited, logged or echoed back.
+let loggedInAt = 0, loginStarts: number[] = [];
+const digits = (v: string) => v.replace(/[٠-٩]/g, c => String('٠١٢٣٤٥٦٧٨٩'.indexOf(c))).replace(/[۰-۹]/g, c => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(c))).replace(/\s/g, '');
+const METHODS = [{ id: 'nafath', label: 'نفاذ', fields: ['nationalId'] }, { id: 'center', label: 'حساب المركز', fields: ['username', 'password'] }];
+const ASK_METHOD = 'كيف تبي تدخل المركز؟ 1) نفاذ  2) اسم المستخدم وكلمة المرور';
+const loginBody = z.object({
+  method: z.enum(['nafath', 'center']).optional(), nationalId: z.string().max(30).optional(),
+  username: z.string().max(30).optional(), password: z.string().max(200).optional(), restart: z.boolean().optional()
+}).strict();
+async function login(action: string, extra: Record<string, unknown> = {}) {
+  if (!config.SHAGMOOM_OWNER_EMAIL) throw fail('لم يُحدد حساب المالك SHAGMOOM_OWNER_EMAIL.', 409);
+  if (!await claim(config.SHAGMOOM_OWNER_EMAIL, true)) throw fail('المتصفح الداخلي مستخدم الآن من حساب آخر.', 409);
+  const r = await ask('center-login', { action, ...extra }, 'center-login-response', 60000);
+  if (r?.step === 'connected') loggedInAt = Date.now();
+  return r;
+}
+const connected = (expiresAt: unknown, already = false) => ({ ok: true, step: 'connected', next: null, expiresAt: Number(expiresAt) || null, prompt: already ? 'المركز متصل من قبل.' : 'تم الدخول. المركز متصل الآن.' });
+function loginFailed(r: any) {
+  const raw = String(r?.error || ''), reason = !raw || /^HTTP|failed to fetch|cannot access/i.test(raw) ? 'تعذر الوصول إلى المركز. حاول بعد قليل.' : raw.slice(0, 200);
+  const retryCode = r?.step === 'otp_error';
+  return { ok: false, step: retryCode ? 'code_required' : r?.step === 'expired' ? 'expired' : 'failed', next: retryCode ? 'POST /login/code' : 'POST /login/start', prompt: retryCode ? `${reason.replace(/[.\s]+$/, "")}. أرسل الرمز مرة أخرى.` : reason };
 }
 
 /** Only counters and state leave the server; never the fetched rows. */
@@ -96,6 +123,51 @@ export async function shagmoomRoutes(app: FastifyInstance) {
     const center = await centerStatus().catch(e => ({ connected: false, error: String(e.message || e) }));
     return { ok: true, actor: ACTOR, center, features: Object.entries(JOBS).map(([id, j]) => ({ id, label: j.label })), saving: 'from_rasid_page', closure: 'disabled' };
   });
+
+  app.get('/login', async () => {
+    const now = await centerStatus();
+    return now.connected ? connected(now.expiresAt, true) : { ok: true, step: 'choose_method', next: 'POST /login/start', methods: METHODS, prompt: ASK_METHOD };
+  });
+
+  app.post('/login/start', async request => {
+    const body = parse(loginBody, request.body ?? {});
+    if (!body.method) return { ok: true, step: 'choose_method', next: 'POST /login/start', methods: METHODS, prompt: ASK_METHOD };
+    const id = digits((body.method === 'nafath' ? body.nationalId : body.username) ?? '');
+    const need = (fields: string[], prompt: string) => ({ ok: true, step: 'input_required', next: 'POST /login/start', method: body.method, fields, prompt });
+    if (body.method === 'nafath' && !/^\d{10}$/.test(id)) return need(['nationalId'], id ? 'رقم الهوية 10 أرقام. أرسله مرة أخرى.' : 'أرسل رقم الهوية.');
+    if (body.method === 'center' && !/^\d{10}$/.test(id)) return need(['username', 'password'], id ? 'اسم المستخدم هو رقم الهوية (10 أرقام). أرسله مرة أخرى.' : 'أرسل اسم المستخدم (رقم الهوية) ثم كلمة المرور.');
+    if (body.method === 'center' && !body.password) return need(['password'], 'أرسل كلمة المرور.');
+    if (!body.restart) { const now = await centerStatus(); if (now.connected) return connected(now.expiresAt, true); }
+    // Repeated wrong passwords can lock the owner's Center account.
+    const at = Date.now(); loginStarts = loginStarts.filter(t => at - t < 10 * 60 * 1000);
+    if (loginStarts.length >= 5) throw fail('محاولات دخول كثيرة. انتظر 10 دقائق.', 429);
+    await audit('center.login.start', body.method); loginStarts.push(at);
+    if (body.method === 'nafath') {
+      const r = await login('nafath-start', { id });
+      if (r?.step !== 'nafath_sent') return loginFailed(r);
+      return { ok: true, step: 'approve_in_nafath', next: 'POST /login/nafath/check', number: String(r.random), expiresInMs: r.expiresInMs, pollEveryMs: 5000, prompt: `افتح تطبيق نفاذ واختر الرقم ${r.random}` };
+    }
+    const r = await login('password-start', { username: id, password: body.password });
+    if (r?.step !== 'otp_sent') return loginFailed(r);
+    return { ok: true, step: 'code_required', next: 'POST /login/code', expiresInMs: r.expiresInMs, prompt: 'وصلك رمز من المركز برسالة نصية. أرسل الأرقام الأربعة.' };
+  });
+
+  app.post('/login/code', async request => {
+    const code = digits(parse(z.object({ code: z.string().max(20) }).strict(), request.body).code);
+    if (!/^\d{4}$/.test(code)) return { ok: false, step: 'code_required', next: 'POST /login/code', prompt: 'الرمز 4 أرقام. أرسله مرة أخرى.' };
+    await audit('center.login.code');
+    const r = await login('otp-verify', { otp: code });
+    return r?.step === 'connected' ? connected(r.expiresAt) : loginFailed(r);
+  });
+
+  app.post('/login/nafath/check', async () => {
+    const r = await login('nafath-check');
+    if (r?.step === 'connected') { await audit('center.login.nafath.connected'); return connected(r.expiresAt); }
+    if (r?.step === 'pending') return { ok: true, step: 'approve_in_nafath', next: 'POST /login/nafath/check', remainingMs: r.remainingMs, pollEveryMs: 5000, prompt: null };
+    return loginFailed(r);
+  });
+
+  app.post('/login/cancel', async () => { await audit('center.login.cancel'); await login('cancel'); return { ok: true, step: 'cancelled', next: null, prompt: 'أُلغي الدخول.' }; });
 
   app.get('/summary', async () => {
     await audit('summary');
