@@ -37,6 +37,9 @@ async function executeCenterApiInSession(operation,params){
       // logged-in tab was never even tried. Now every open Center tab is tried in
       // turn, and the last failure is only surfaced once none of them worked.
       if(result)lastFailure={...result,centerTabId:tab.id};
+      // v0.27.107: a decision may already have reached the Center when its request fails, so try another
+      // tab only when this one was refused for its session; never re-send after a timeout or network error.
+      if(operation==='closure.decision.submit'&&result&&!(result.httpStatus===401||/AUTH|EXECUTOR_MISSING/.test(String(result.code||''))))return lastFailure;
     }catch{}
   }
   return lastFailure||{ok:false,code:'CENTER_SESSION_TAB_REQUIRED',error:'لا توجد جلسة مركز جاهزة للعمل بالخلفية. افتح المركز وسجل الدخول مرة واحدة فقط.'};

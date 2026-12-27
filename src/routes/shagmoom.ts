@@ -4,14 +4,14 @@ import { z } from 'zod';
 import { ask, centerIsConnected, claim } from '../collector/bridge.js';
 import { config } from '../config.js';
 import { pool } from '../db/pool.js';
+import { shagmoomClosureRoutes } from './shagmoom-closure.js';
+import { audit, digits, fail, parse } from './shagmoom-common.js';
 
 // Gateway for Shagmoom, the MADAR agent. A fixed list of named operations: it cannot forward an
-// arbitrary message to the Collector, and there is deliberately no closure/accept/reject route.
-// Nor a save route: the Collector's own save only fills its local store. Classifying by department and
+// arbitrary message to the Collector. Accept/return lives in shagmoom-closure.ts behind the owner's PIN.
+// There is deliberately no save route: the Collector's own save only fills its local store. Classifying by department and
 // writing to Rasid's database happen on the Rasid page, which picks up the finished job.
 const ACTOR = 'shagmoom';
-// 4xx only: DigitalOcean replaces the body of 5xx replies, which would hide the reason.
-const fail = (message: string, statusCode: number) => Object.assign(new Error(message), { statusCode });
 
 type Job = { label: string; start: [string, Record<string, unknown>, string?]; status: [string, Record<string, unknown>]; stop?: [string, Record<string, unknown>] };
 const licenceJob = (label: string, feature: number): Job => ({
@@ -27,11 +27,6 @@ const JOBS = {
   accidents: { label: 'الحوادث', start: ['feature9-start', {}, 'feature9-ack'], status: ['feature9-status', {}] }
 } satisfies Record<string, Job>;
 type Feature = keyof typeof JOBS;
-const parse = <T extends z.ZodTypeAny>(schema: T, data: unknown): z.infer<T> => {
-  const r = schema.safeParse(data);
-  if (!r.success) throw fail('طلب غير صالح: ' + r.error.issues.map(i => i.path.join('.') || i.code).join('، '), 400);
-  return r.data;
-};
 const featureParam = z.object({ feature: z.enum(Object.keys(JOBS) as [Feature, ...Feature[]]) });
 
 const jobIds = new Map<Feature, string>();
@@ -46,14 +41,6 @@ function authenticate(request: FastifyRequest) {
   hits.push(now);
 }
 
-let auditReady: Promise<unknown> | null = null;
-/** Written before the operation runs: what cannot be recorded is not done. */
-async function audit(operation: string, target = '') {
-  auditReady ??= pool.query(`CREATE TABLE IF NOT EXISTS developed_licenses.agent_audit (id bigserial PRIMARY KEY, actor text NOT NULL, operation text NOT NULL, target text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now())`)
-    .catch(e => { auditReady = null; throw e; });
-  await auditReady;
-  await pool.query('INSERT INTO developed_licenses.agent_audit(actor,operation,target) VALUES($1,$2,$3)', [ACTOR, operation, target]);
-}
 
 async function useCenter() {
   if (!config.SHAGMOOM_OWNER_EMAIL) throw fail('لم يُحدد حساب المالك SHAGMOOM_OWNER_EMAIL.', 409);
@@ -74,7 +61,6 @@ async function requireCenter() {
 // Login conversation. Every reply says what to do next (`step`, `next`) and carries a sentence to show the owner (`prompt`).
 // Credentials are passed on to the Center once: never stored, audited, logged or echoed back.
 let loggedInAt = 0, loginStarts: number[] = [];
-const digits = (v: string) => v.replace(/[٠-٩]/g, c => String('٠١٢٣٤٥٦٧٨٩'.indexOf(c))).replace(/[۰-۹]/g, c => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(c))).replace(/\s/g, '');
 const METHODS = [{ id: 'nafath', label: 'نفاذ', fields: ['nationalId'] }, { id: 'center', label: 'حساب المركز', fields: ['username', 'password'] }];
 const ASK_METHOD = 'كيف تبي تدخل المركز؟ 1) نفاذ  2) اسم المستخدم وكلمة المرور';
 const loginBody = z.object({
@@ -121,8 +107,10 @@ export async function shagmoomRoutes(app: FastifyInstance) {
 
   app.get('/status', async () => {
     const center = await centerStatus().catch(e => ({ connected: false, error: String(e.message || e) }));
-    return { ok: true, actor: ACTOR, center, features: Object.entries(JOBS).map(([id, j]) => ({ id, label: j.label })), saving: 'from_rasid_page', closure: 'disabled' };
+    return { ok: true, actor: ACTOR, center, features: Object.entries(JOBS).map(([id, j]) => ({ id, label: j.label })), saving: 'from_rasid_page', closure: config.SHAGMOOM_DECISION_PIN ? 'pin_required' : 'disabled' };
   });
+
+  await shagmoomClosureRoutes(app, requireCenter);
 
   app.get('/login', async () => {
     const now = await centerStatus();
