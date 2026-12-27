@@ -15,6 +15,7 @@ const schema=z.object({
   API_ADMIN_TOKEN:z.string().min(16).optional(),
   COLLECTOR_INGEST_TOKEN:z.string().min(16).optional(),
   COORD_HMAC_SECRET:z.string().min(16).optional(),
+  DISABLE_BACKGROUND_JOBS:z.enum(['true','false']).default('false'),
   CURRENT_DATABASE_URL:z.string().optional(),
   STATEMENT_TIMEOUT_MS:z.coerce.number().default(15000),
   AUTO_MIGRATE:z.enum(['true','false']).default('true'),
