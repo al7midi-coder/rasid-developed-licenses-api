@@ -60,7 +60,7 @@ export async function ask(type: string, extra: Record<string, unknown> = {}, rep
     const hit = events.find(e => e.seq > from && (e.message as any)?.requestId === requestId && (e.message as any)?.type === replyType);
     if (hit) return (hit.message as any).response;
     const left = until - Date.now();
-    if (left <= 0) throw Object.assign(new Error('لم يرد الجامع خلال المهلة.'), { statusCode: 504 });
+    if (left <= 0) throw Object.assign(new Error('لم يرد الجامع خلال المهلة.'), { statusCode: 409 });
     await new Promise<void>(resolve => {
       const done = () => { clearTimeout(t); wake.off('event', done); resolve(); };
       const t = setTimeout(done, left); wake.on('event', done);

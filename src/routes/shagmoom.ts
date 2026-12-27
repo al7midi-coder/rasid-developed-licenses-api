@@ -10,6 +10,7 @@ import { pool } from '../db/pool.js';
 // Nor a save route: the Collector's own save only fills its local store. Classifying by department and
 // writing to Rasid's database happen on the Rasid page, which picks up the finished job.
 const ACTOR = 'shagmoom';
+// 4xx only: DigitalOcean replaces the body of 5xx replies, which would hide the reason.
 const fail = (message: string, statusCode: number) => Object.assign(new Error(message), { statusCode });
 
 type Job = { label: string; start: [string, Record<string, unknown>, string?]; status: [string, Record<string, unknown>]; stop?: [string, Record<string, unknown>] };
@@ -37,7 +38,7 @@ const jobIds = new Map<Feature, string>();
 
 let hits: number[] = [];
 function authenticate(request: FastifyRequest) {
-  if (!config.SHAGMOOM_API_KEY) throw fail('بوابة شغموم غير مفعّلة.', 503);
+  if (!config.SHAGMOOM_API_KEY) throw fail('بوابة شغموم غير مفعّلة.', 403);
   const given = Buffer.from(String(request.headers.authorization || '')), want = Buffer.from(`Bearer ${config.SHAGMOOM_API_KEY}`);
   if (given.length !== want.length || !timingSafeEqual(given, want)) throw fail('غير مصرح', 401);
   const now = Date.now(); hits = hits.filter(t => now - t < 60000);
@@ -55,7 +56,7 @@ async function audit(operation: string, target = '') {
 }
 
 async function useCenter() {
-  if (!config.SHAGMOOM_OWNER_EMAIL) throw fail('لم يُحدد حساب المالك SHAGMOOM_OWNER_EMAIL.', 503);
+  if (!config.SHAGMOOM_OWNER_EMAIL) throw fail('لم يُحدد حساب المالك SHAGMOOM_OWNER_EMAIL.', 409);
   if (!await claim(config.SHAGMOOM_OWNER_EMAIL, centerIsConnected())) throw fail('المتصفح الداخلي مستخدم الآن من حساب آخر.', 409);
 }
 async function centerStatus() {
