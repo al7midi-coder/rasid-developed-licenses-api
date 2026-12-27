@@ -1,80 +1,131 @@
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync } from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { config } from '../config.js';
 
-// Same Chromium-discovery pattern already used by coordination-pdf.ts (playwright-core +
-// the Alpine `chromium` apk package, or a Playwright-managed download as a fallback) — this
-// repo's Docker image already knows how to run Chromium, so the collector service reuses
-// the exact same container, no base-image change.
+// Runs the real Collector extension inside a server-side Chromium, instead of re-implementing
+// each feature here. The website's messages are handed to the extension's own platform_bridge.js
+// on a blank local page (the extension's manifest already matches http://127.0.0.1:8765/*), so
+// every feature behaves exactly as it does in the user's Chrome.
+const here = path.dirname(fileURLToPath(import.meta.url));
+const EXTENSION_DIR = path.resolve(here, '../../collector-extension');
+const PROFILE_DIR = path.join(os.tmpdir(), 'rasid-collector-profile');
+const RELAY_PORT = 8765;
+const CENTER = /^https:\/\/es\.ripc\.gov\.sa\//;
+
 function findChromium(): string | undefined {
   const env = process.env.CHROMIUM_PATH || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
   if (env && existsSync(env)) return env;
-  for (const p of ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable']) if (existsSync(p)) return p;
-  const roots = [process.env.PLAYWRIGHT_BROWSERS_PATH, '/opt/pw-browsers', path.join(process.env.HOME || '/root', '.cache/ms-playwright')].filter(Boolean) as string[];
-  for (const r of roots) {
+  for (const p of ['/usr/bin/chromium', '/usr/bin/chromium-browser']) if (existsSync(p)) return p;
+  for (const root of ['/opt/pw-browsers', path.join(os.homedir(), '.cache/ms-playwright')]) {
     try {
-      for (const d of readdirSync(r).sort().reverse()) {
-        for (const sub of ['chrome-linux/chrome', 'chrome-linux/headless_shell']) {
-          const p = path.join(r, d, sub);
-          if (d.startsWith('chromium') && existsSync(p)) return p;
-        }
+      for (const d of readdirSync(root).sort().reverse()) for (const sub of ['chrome-linux64/chrome', 'chrome-linux/chrome']) {
+        const p = path.join(root, d, sub);
+        if (d.startsWith('chromium') && existsSync(p)) return p;
       }
-    } catch { /* ignore */ }
+    } catch { /* not installed there */ }
   }
   return undefined;
 }
 
-const CENTER_ORIGIN = 'https://es.ripc.gov.sa';
-const CENTER_ANCHOR_URL = CENTER_ORIGIN + '/ripc-main/#/registration/login';
+// Local un-authenticated proxy in front of the Saudi one. Chromium's own proxy credentials do
+// not reliably reach requests made by an extension's service worker, so the credentials are
+// added here. Only Center hosts leave through Saudi Arabia; everything else goes out directly.
+let localProxyUrl: Promise<string> | null = null;
+export function startLocalProxy(upstreamUrl: string, username = '', password = ''): Promise<string> {
+  const upstream = new URL(upstreamUrl);
+  if (upstream.protocol !== 'http:') throw new Error('CENTER_PROXY_SERVER يجب أن يبدأ بـ http://');
+  const auth = username ? `Proxy-Authorization: Basic ${Buffer.from(`${username}:${password}`).toString('base64')}\r\n` : '';
+  const server = http.createServer((_req, res) => { res.writeHead(405); res.end(); });
+  server.on('connect', (req, client, head) => {
+    const target = String(req.url || '');
+    const i = target.lastIndexOf(':');
+    const host = target.slice(0, i), port = Number(target.slice(i + 1)) || 443;
+    const viaSaudi = host === 'ripc.gov.sa' || host.endsWith('.ripc.gov.sa');
+    const out = viaSaudi ? net.connect(Number(upstream.port) || 80, upstream.hostname) : net.connect(port, host);
+    const kill = () => { client.destroy(); out.destroy(); };
+    client.on('error', kill); out.on('error', kill); client.on('close', () => out.destroy()); out.on('close', () => client.destroy());
+    out.on('connect', () => {
+      if (viaSaudi) out.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${auth}\r\n`);
+      else client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) out.write(head);
+      out.pipe(client); client.pipe(out);
+    });
+  });
+  return new Promise((resolve, reject) => {
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${(server.address() as net.AddressInfo).port}`));
+  });
+}
 
-// Single persistent browser + single persistent page for the whole process. Unlike the
-// Collector extension (which opened a fresh background Center tab per login step, to dodge
-// Chrome's own background-tab discarding inside the user's real browser window), this
-// service owns a dedicated Chromium process with exactly one page — there is no other
-// "foreground" tab competing for it, so none of that tab-discarding/freezing class of bug
-// applies here. One page is kept open and reused for the whole process lifetime: the
-// Center's session lives in that page's own localStorage, and re-navigating away would
-// lose it.
-//
-// IMPORTANT (operational caveat, not a code bug): this session lives only in this
-// process's memory + the page's in-memory localStorage. A redeploy or container restart on
-// DigitalOcean App Platform wipes it — the one-time Center login (username/password + OTP,
-// or Nafath) will need to be repeated after any restart. There is no persistent volume
-// wired up yet to survive that; see README notes for the storageState-persistence TODO.
-let browserPromise: Promise<any> | null = null;
-let pagePromise: Promise<any> | null = null;
+let relayServer: Promise<void> | null = null;
+function startRelayServer(): Promise<void> {
+  return relayServer ??= new Promise((resolve, reject) => {
+    const s = http.createServer((_req, res) => { res.setHeader('content-type', 'text/html; charset=utf-8'); res.end('<!doctype html><title>Rasid relay</title>'); });
+    s.on('error', e => { relayServer = null; reject(e); });
+    s.listen(RELAY_PORT, '127.0.0.1', () => resolve());
+  });
+}
 
-async function launchBrowser(): Promise<any> {
+type Handle = { context: any; page: any };
+let current: Promise<Handle> | null = null;
+
+async function launch(onMessage: (m: unknown) => void): Promise<Handle> {
+  await startRelayServer();
   const pw: any = await import('playwright-core');
   const chromium = pw.chromium ?? pw.default?.chromium;
   const executablePath = findChromium();
-  if (!chromium) throw new Error('حزمة playwright-core غير متاحة في هذا السيرفر.');
   if (!executablePath) throw new Error('متصفح Chromium غير مثبّت في هذا السيرفر (تحقق من CHROMIUM_PATH).');
-  const proxy = config.CENTER_PROXY_SERVER
-    ? { server: config.CENTER_PROXY_SERVER, username: config.CENTER_PROXY_USERNAME, password: config.CENTER_PROXY_PASSWORD }
-    : undefined;
-  return chromium.launch({ executablePath, headless: true, proxy, args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'] });
+  if (config.CENTER_PROXY_SERVER) localProxyUrl ??= startLocalProxy(config.CENTER_PROXY_SERVER, config.CENTER_PROXY_USERNAME, config.CENTER_PROXY_PASSWORD);
+  const proxy = localProxyUrl ? { server: await localProxyUrl, bypass: '127.0.0.1' } : undefined;
+  const context = await chromium.launchPersistentContext(PROFILE_DIR, {
+    executablePath, proxy, headless: false, viewport: { width: 1366, height: 768 }, locale: 'ar-SA', timezoneId: 'Asia/Riyadh',
+    ignoreDefaultArgs: ['--disable-extensions'],
+    args: ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+      `--disable-extensions-except=${EXTENSION_DIR}`, `--load-extension=${EXTENSION_DIR}`]
+  });
+  try {
+    const page = await context.newPage();
+    await page.exposeFunction('__rasidRelay', onMessage);
+    await page.addInitScript(() => {
+      window.addEventListener('message', e => { if (e.source === window && e.data?.__rasidCollectorLookup === true) (window as any).__rasidRelay(e.data); });
+    });
+    const ready = page.waitForEvent('console', { predicate: (m: any) => m.text() === 'rasid-bridge-ready', timeout: 20000 });
+    await page.addInitScript(() => {
+      window.addEventListener('message', e => { if (e.data?.type === 'bridge-ready') console.log('rasid-bridge-ready'); });
+    });
+    await Promise.all([ready, page.goto(`http://127.0.0.1:${RELAY_PORT}/`)]);
+    for (const p of context.pages()) if (p !== page && p.url() === 'about:blank') await p.close().catch(() => {});
+    return { context, page };
+  } catch (e) { await context.close().catch(() => {}); throw e; }
 }
 
-export async function getCenterPage(): Promise<any> {
-  if (!browserPromise) browserPromise = launchBrowser();
-  const browser = await browserPromise;
-  if (!pagePromise) {
-    pagePromise = (async () => {
-      const page = await browser.newPage();
-      await page.goto(CENTER_ANCHOR_URL, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-      return page;
-    })();
+export async function getRelay(onMessage: (m: unknown) => void, onLost: () => void): Promise<Handle> {
+  if (!current) {
+    const started = launch(onMessage);
+    current = started;
+    started.then(h => {
+      const lost = () => { if (current === started) { current = null; h.context.close().catch(() => {}); onLost(); } };
+      h.context.on('close', lost); h.page.on('close', lost); h.page.on('crash', lost);
+    }, () => { if (current === started) current = null; });
   }
-  const page = await pagePromise;
-  if (page.isClosed()) { pagePromise = null; return getCenterPage(); }
-  return page;
+  return current;
 }
 
-export async function shutdownBrowser(): Promise<void> {
-  try { const page = pagePromise ? await pagePromise.catch(() => null) : null; await page?.close(); } catch { /* ignore */ }
-  try { const browser = browserPromise ? await browserPromise.catch(() => null) : null; await browser?.close(); } catch { /* ignore */ }
-  pagePromise = null; browserPromise = null;
+/** The extension opens a fresh Center tab per login step; keep only the newest one afterwards. */
+export async function trimCenterTabs(): Promise<void> {
+  const h = await current?.catch(() => null);
+  const tabs = (h?.context.pages() ?? []).filter((p: any) => CENTER.test(p.url()));
+  for (const p of tabs.slice(0, -1)) await p.close().catch(() => {});
 }
 
-export { CENTER_ORIGIN };
+/** Ends the Center session completely, so the next account cannot inherit it. */
+export async function resetBrowser(): Promise<void> {
+  const old = current; current = null;
+  const h = await old?.catch(() => null);
+  await h?.context.close().catch(() => {});
+  rmSync(PROFILE_DIR, { recursive: true, force: true });
+}

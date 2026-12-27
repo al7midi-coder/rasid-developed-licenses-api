@@ -17,6 +17,6 @@ COPY migrations ./migrations
 COPY rasid ./rasid
 COPY seed ./seed
 COPY assets ./assets
-COPY src/collector-scripts ./dist/collector-scripts
+COPY collector-extension ./collector-extension
 EXPOSE 8080
 CMD ["node", "dist/index.js"]

@@ -1,0 +1,128 @@
+{
+  "manifest_version": 3,
+  "name": "جلب التراخيص \"راصد\"",
+  "version": "0.27.106",
+  "version_name": "0.27.106",
+  "description": "جامع تراخيص راصد 0.27.106: يظهر اسم المستخدم كما هو في المركز بدل رقم الهوية.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage",
+    "downloads",
+    "webNavigation",
+    "alarms",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://es.ripc.gov.sa/*",
+    "https://script.google.com/*",
+    "https://script.googleusercontent.com/*",
+    "https://sustaqua.com/*",
+    "https://*.sustaqua.com/*",
+    "https://rasid-platform-2026.web.app/*",
+    "https://rasid-platform-2026.firebaseapp.com/*",
+    "https://*.ripc.gov.sa/*",
+    "https://*.web.app/*",
+    "https://*.firebaseapp.com/*",
+    "http://127.0.0.1:8765/*",
+    "http://localhost:8765/*"
+  ],
+  "action": {
+    "default_title": "جلب التراخيص \"راصد\"",
+    "default_popup": "popup_shell.html",
+    "default_icon": {
+      "16": "rasid-logo.png",
+      "32": "rasid-logo.png"
+    }
+  },
+  "background": {
+    "service_worker": "background_bootstrap.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://es.ripc.gov.sa/*"
+      ],
+      "js": [
+        "center_desktop_viewport.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false,
+      "match_about_blank": false
+    },
+    {
+      "matches": [
+        "https://es.ripc.gov.sa/*"
+      ],
+      "js": [
+        "content.js",
+        "closure_learning_file_observer.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true,
+      "match_about_blank": false
+    },
+    {
+      "matches": [
+        "https://es.ripc.gov.sa/*"
+      ],
+      "js": [
+        "target_lookup_relay.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false,
+      "match_about_blank": false
+    },
+    {
+      "matches": [
+        "https://es.ripc.gov.sa/*"
+      ],
+      "js": [
+        "coordinate_quality.js",
+        "center_api_registry.js",
+        "bounded_page_executor.js",
+        "auth_renewal_singleflight.js",
+        "passive_inject.js",
+        "feature11_comprehensive_update_patch.js",
+        "feature4_early_stop_patch.js",
+        "feature5_network_probe.js",
+        "emergency_network_probe.js",
+        "emergency_detail_concurrency_patch.js",
+        "closure_action_inject.js",
+        "owner_closure_accept_api_patch.js",
+        "closure_learning_formdata_probe.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false,
+      "match_about_blank": false
+    },
+    {
+      "matches": [
+        "https://sustaqua.com/*",
+        "https://*.sustaqua.com/*",
+        "https://rasid-platform-2026.web.app/*",
+        "https://rasid-platform-2026.firebaseapp.com/*",
+        "https://*.web.app/*",
+        "https://*.firebaseapp.com/*",
+        "http://127.0.0.1:8765/*",
+        "http://localhost:8765/*"
+      ],
+      "js": [
+        "platform_bridge.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqNWoIFGgHMLjjuhFu72C0kbCq4hOIcMUTYW1+JjTwl03Oo1181dNTzOAcxnJExB92Rqk5+3F39EASPEs/YB53YteNTTA+rUs3PpQq0mD4SsrCEWjdtRjW+4gic/U55RNFPMNLsa/QVEHcOrmglN8LQD1sZMMy0DZpbZy8j4k6ZKkjnrLuSI7VAwGOBZS1BLvLO2wocJQaARjPgm+Ms55zvzF9SX4kKuQxIOcrKDgND1eO6CmiSXTArA3hIucxev9AD/C7IfsEYw0Z9IkYqHeP02Wqiydkzz9wRZXCz6AJkf+PnT2CTl7lX5ktosNPqnL8EEVyLd1uVHk0eUX98pnKwIDAQAB",
+  "icons": {
+    "16": "rasid-logo.png",
+    "32": "rasid-logo.png",
+    "48": "rasid-logo.png",
+    "128": "rasid-logo.png"
+  }
+}
