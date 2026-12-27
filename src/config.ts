@@ -23,7 +23,7 @@ const schema=z.object({
   CENTER_PROXY_PASSWORD:z.string().optional(),
   // Shagmoom (MADAR's agent) signs in with its own key, never a person's password. Unset = gateway closed.
   SHAGMOOM_API_KEY:z.string().regex(/^[a-f0-9]{64}$/).optional(),
-  // Accepting or returning a closure request also needs this secret, typed by the owner each time. Unset = decisions closed.
+  // Accepting or returning a closure request also needs this secret, typed by the owner once every 8 hours. Unset = decisions closed.
   SHAGMOOM_DECISION_PIN:z.string().regex(/^\d{6,12}$/).optional(),
   // The Rasid account whose Center session Shagmoom may use.
   SHAGMOOM_OWNER_EMAIL:z.string().email().transform(x=>x.toLowerCase()).optional(),

@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { ask, centerIsConnected, claim } from '../collector/bridge.js';
 import { config } from '../config.js';
 import { pool } from '../db/pool.js';
-import { shagmoomClosureRoutes } from './shagmoom-closure.js';
+import { decisionAccess, shagmoomClosureRoutes } from './shagmoom-closure.js';
 import { audit, digits, fail, parse } from './shagmoom-common.js';
 
 // Gateway for Shagmoom, the MADAR agent. A fixed list of named operations: it cannot forward an
@@ -107,7 +107,7 @@ export async function shagmoomRoutes(app: FastifyInstance) {
 
   app.get('/status', async () => {
     const center = await centerStatus().catch(e => ({ connected: false, error: String(e.message || e) }));
-    return { ok: true, actor: ACTOR, center, features: Object.entries(JOBS).map(([id, j]) => ({ id, label: j.label })), saving: 'from_rasid_page', closure: config.SHAGMOOM_DECISION_PIN ? 'pin_required' : 'disabled' };
+    return { ok: true, actor: ACTOR, center, features: Object.entries(JOBS).map(([id, j]) => ({ id, label: j.label })), saving: 'from_rasid_page', ...decisionAccess() };
   });
 
   await shagmoomClosureRoutes(app, requireCenter);

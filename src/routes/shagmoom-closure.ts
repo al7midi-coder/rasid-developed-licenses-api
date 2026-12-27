@@ -6,7 +6,7 @@ import { config } from '../config.js';
 import { pool } from '../db/pool.js';
 import { audit, digits, fail, once, parse } from './shagmoom-common.js';
 
-// Review a closure request, decide on it with the owner's PIN, and keep every decision as a lesson.
+// Review a closure request, decide on it (the owner's PIN opens decisions for 8 hours, then each one needs a yes), and keep every decision as a lesson.
 // The Collector's own executor does the work in the Center: it re-reads the request before deciding,
 // submits once, and re-reads after. Nothing here ever submits a second time on its own.
 const ACTOR = 'شغموم (بأمر المالك)';
@@ -53,8 +53,13 @@ async function readFlow(flowId: string) {
 // Only files seen in a review can be downloaded, so the route is not an open door to the Center's file store.
 const known = new Set<string>();
 
-type Pending = { id: string; licenseNumber: string; flowId: string; decision: Decision; reason: string; note: string; imageCodes: string[]; opinion?: { recommendation: Decision; finding: string; confidence?: number }; status: string; at: number; state: 'awaiting_pin' | 'executing' | 'done' | 'failed' | 'unknown' | 'cancelled'; prompt: string; warning?: string };
+type Pending = { id: string; licenseNumber: string; flowId: string; decision: Decision; reason: string; note: string; imageCodes: string[]; opinion?: { recommendation: Decision; finding: string; confidence?: number }; status: string; at: number; state: 'awaiting_confirm' | 'executing' | 'done' | 'failed' | 'unknown' | 'cancelled'; prompt: string; warning?: string };
 const decisions = new Map<string, Pending>();
+// Kept in memory only, so a restart locks again. Fixed length: using it does not extend it.
+let unlockedUntil = 0;
+const UNLOCK_MS = 8 * 60 * 60 * 1000;
+const unlocked = () => Date.now() < unlockedUntil;
+export const decisionAccess = () => !config.SHAGMOOM_DECISION_PIN ? { decisions: 'disabled', unlockedUntil: null } : unlocked() ? { decisions: 'open', unlockedUntil } : { decisions: 'pin_required', unlockedUntil: null };
 let busy = false, wrongPins: number[] = [];
 const PENDING_MS = 10 * 60 * 1000, LOCK_MS = 60 * 60 * 1000;
 const show = (d: Pending) => ({ ok: !['failed', 'unknown'].includes(d.state), decisionId: d.id, licenseNumber: d.licenseNumber, decision: d.decision, reason: d.reason || null, state: d.state, centerStatus: d.status, prompt: d.prompt, warning: d.warning ?? null });
@@ -63,7 +68,7 @@ function checkPin(pin: string) {
   const now = Date.now(); wrongPins = wrongPins.filter(t => now - t < LOCK_MS);
   if (wrongPins.length >= 5) throw fail('أُقفل التأكيد ساعة بسبب تكرار رمز خاطئ.', 429);
   const given = Buffer.from(pin), want = Buffer.from(config.SHAGMOOM_DECISION_PIN!);
-  if (given.length === want.length && timingSafeEqual(given, want)) { wrongPins = []; return; }
+  if (given.length === want.length && timingSafeEqual(given, want)) { wrongPins = []; unlockedUntil = now + UNLOCK_MS; return; }
   wrongPins.push(now);
   throw fail(`الرمز السري غير صحيح. باقي ${5 - wrongPins.length} محاولات.`, 403);
 }
@@ -120,7 +125,7 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     const { licenseNumber } = parse(z.object({ licenseNumber: licenseNo }).strict(), request.body);
     await requireCenter(); await audit('closure.review', licenseNumber);
     const v = await readLive(licenseNumber);
-    return { ok: true, ...v, canDecide: SUPERVISOR.test(v.status), decisions: config.SHAGMOOM_DECISION_PIN ? 'pin_required' : 'disabled' };
+    return { ok: true, ...v, canDecide: SUPERVISOR.test(v.status), ...decisionAccess() };
   });
 
   app.get('/files/:code', async (request, reply) => {
@@ -137,6 +142,14 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     return reply.header('x-content-type-options', 'nosniff').type(mime).send(Buffer.from(String(f.base64), 'base64'));
   });
 
+  app.post('/unlock', async request => {
+    const { pin } = parse(z.object({ pin: z.string().max(40).transform(digits) }).strict(), request.body);
+    if (!config.SHAGMOOM_DECISION_PIN) throw fail('القبول والإعادة مقفلة. يلزم أن يضع المالك SHAGMOOM_DECISION_PIN في إعدادات الخادم.', 403);
+    checkPin(pin); await audit('closure.unlock');
+    return { ok: true, ...decisionAccess(), prompt: 'تم. القبول والإعادة مفتوحة 8 ساعات.' };
+  });
+  app.post('/lock', async () => { unlockedUntil = 0; await audit('closure.lock'); return { ok: true, ...decisionAccess(), prompt: 'أُقفل القبول والإعادة.' }; });
+
   app.post('/decision/prepare', async request => {
     const b = parse(z.object({
       licenseNumber: licenseNo, decision: z.enum(['accept', 'return']), reason: z.string().trim().max(500).default(''), note: z.string().trim().max(1000).default(''), imageCodes: codes,
@@ -148,25 +161,26 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     const v = await readLive(b.licenseNumber);
     if (!SUPERVISOR.test(v.status)) return { ok: false, state: 'not_allowed', centerStatus: v.status, prompt: `حالة الرخصة ${b.licenseNumber} «${v.status || 'غير محددة'}»، وليست تحت معالجة الجهة المشرفة. لم يُنفذ شيء.` };
     await audit('closure.prepare', `${b.licenseNumber}:${b.decision}`);
-    for (const [id, d] of decisions) if (d.state === 'awaiting_pin' ? d.licenseNumber === b.licenseNumber || Date.now() - d.at > PENDING_MS : Date.now() - d.at > 24 * LOCK_MS) decisions.delete(id);
+    for (const [id, d] of decisions) if (d.state === 'awaiting_confirm' ? d.licenseNumber === b.licenseNumber || Date.now() - d.at > PENDING_MS : Date.now() - d.at > 24 * LOCK_MS) decisions.delete(id);
     const place = [v.details['اسم المقاول'], v.details['اسم الشارع']].filter(Boolean).join('، ');
-    const d: Pending = { id: randomUUID(), ...b, flowId: v.flowId, status: v.status, at: Date.now(), state: 'awaiting_pin', prompt: `الرخصة ${b.licenseNumber}${place ? ` (${place})` : ''}\nالقرار: ${b.decision === 'accept' ? 'قبول وإغلاق' : 'إعادة للمقاول'}${b.reason && b.decision === 'return' ? `\nالسبب: ${b.reason}` : ''}\nللتنفيذ أرسل رمزك السري. لا يمكن التراجع بعد التنفيذ.` };
+    const d: Pending = { id: randomUUID(), ...b, flowId: v.flowId, status: v.status, at: Date.now(), state: 'awaiting_confirm', prompt: `الرخصة ${b.licenseNumber}${place ? ` (${place})` : ''}\nالقرار: ${b.decision === 'accept' ? 'قبول وإغلاق' : 'إعادة للمقاول'}${b.reason && b.decision === 'return' ? `\nالسبب: ${b.reason}` : ''}\n${unlocked() ? 'أنفذ؟ (نعم / لا)' : 'للتنفيذ أرسل رمزك السري. يبقى مفتوحًا 8 ساعات.'} لا يمكن التراجع بعد التنفيذ.` };
     decisions.set(d.id, d);
-    return { ...show(d), expiresInMs: PENDING_MS };
+    return { ...show(d), pinRequired: !unlocked(), expiresInMs: PENDING_MS };
   });
 
   app.post('/decision/confirm', async request => {
-    const b = parse(z.object({ decisionId: z.string().uuid(), pin: z.string().max(40).transform(digits) }).strict(), request.body);
+    const b = parse(z.object({ decisionId: z.string().uuid(), pin: z.string().max(40).transform(digits).optional() }).strict(), request.body);
     if (!config.SHAGMOOM_DECISION_PIN) throw fail('القبول والإعادة مقفلة.', 403);
     const d = decisions.get(b.decisionId);
     if (!d) throw fail('انتهى هذا الطلب. ابدأ من جديد.', 404);
-    if (d.state !== 'awaiting_pin') return show(d); // a repeated confirm reports, never re-executes
+    if (d.state !== 'awaiting_confirm') return show(d); // a repeated confirm reports, never re-executes
     if (Date.now() - d.at > PENDING_MS) { decisions.delete(d.id); throw fail('انتهت مهلة التأكيد. ابدأ من جديد.', 409); }
-    checkPin(b.pin);
+    if (b.pin !== undefined) checkPin(b.pin);
+    else if (!unlocked()) return { ...show(d), ok: false, pinRequired: true, prompt: 'أرسل رمزك السري. يبقى مفتوحًا 8 ساعات.' };
     if (busy) throw fail('قرار سابق ما زال ينفذ. انتظر لحظات ثم أعد التأكيد.', 409);
     busy = true; d.state = 'executing'; d.prompt = `جارٍ التنفيذ على الرخصة ${d.licenseNumber}…`; // set before any await, so two confirms cannot both run
     try { await requireCenter(); await audit('closure.confirm', `${d.licenseNumber}:${d.decision}`); }
-    catch (e) { busy = false; d.state = 'awaiting_pin'; throw e; }
+    catch (e) { busy = false; d.state = 'awaiting_confirm'; throw e; }
     void execute(d);
     return show(d);
   });
@@ -179,7 +193,7 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
   app.post('/decision/:id/cancel', async request => {
     const d = decisions.get(parse(z.object({ id: z.string().uuid() }), request.params).id);
     if (!d) throw fail('لا يوجد قرار بهذا الرقم.', 404);
-    if (d.state === 'awaiting_pin') { d.state = 'cancelled'; d.prompt = 'أُلغي القرار ولم يُنفذ شيء.'; }
+    if (d.state === 'awaiting_confirm') { d.state = 'cancelled'; d.prompt = 'أُلغي القرار ولم يُنفذ شيء.'; }
     return show(d);
   });
 
