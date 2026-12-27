@@ -16,6 +16,14 @@ const schema=z.object({
   COLLECTOR_INGEST_TOKEN:z.string().min(16).optional(),
   COORD_HMAC_SECRET:z.string().min(16).optional(),
   DISABLE_BACKGROUND_JOBS:z.enum(['true','false']).default('false'),
+  // Saudi-exit SOCKS5 proxy for the Collector Service's Chromium process — the Center
+  // (es.ripc.gov.sa) appears to block/redirect requests from non-Saudi cloud IPs, so all
+  // of Chromium's traffic (page navigation + in-page fetch()) is routed through a
+  // self-hosted proxy on a Saudi VPS. Leave CENTER_PROXY_SERVER unset to disable (useful
+  // for local dev, where this workaround isn't needed).
+  CENTER_PROXY_SERVER:z.string().optional(),
+  CENTER_PROXY_USERNAME:z.string().optional(),
+  CENTER_PROXY_PASSWORD:z.string().optional(),
   CURRENT_DATABASE_URL:z.string().optional(),
   STATEMENT_TIMEOUT_MS:z.coerce.number().default(15000),
   AUTO_MIGRATE:z.enum(['true','false']).default('true'),

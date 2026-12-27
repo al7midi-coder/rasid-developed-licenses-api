@@ -1,5 +1,6 @@
 import { existsSync, readdirSync } from 'node:fs';
 import path from 'node:path';
+import { config } from '../config.js';
 
 // Same Chromium-discovery pattern already used by coordination-pdf.ts (playwright-core +
 // the Alpine `chromium` apk package, or a Playwright-managed download as a fallback) — this
@@ -49,7 +50,10 @@ async function launchBrowser(): Promise<any> {
   const executablePath = findChromium();
   if (!chromium) throw new Error('حزمة playwright-core غير متاحة في هذا السيرفر.');
   if (!executablePath) throw new Error('متصفح Chromium غير مثبّت في هذا السيرفر (تحقق من CHROMIUM_PATH).');
-  return chromium.launch({ executablePath, headless: true, args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'] });
+  const proxy = config.CENTER_PROXY_SERVER
+    ? { server: config.CENTER_PROXY_SERVER, username: config.CENTER_PROXY_USERNAME, password: config.CENTER_PROXY_PASSWORD }
+    : undefined;
+  return chromium.launch({ executablePath, headless: true, proxy, args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'] });
 }
 
 export async function getCenterPage(): Promise<any> {
