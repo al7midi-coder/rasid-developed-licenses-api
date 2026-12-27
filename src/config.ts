@@ -21,6 +21,10 @@ const schema=z.object({
   CENTER_PROXY_SERVER:z.string().optional(),
   CENTER_PROXY_USERNAME:z.string().optional(),
   CENTER_PROXY_PASSWORD:z.string().optional(),
+  // Shagmoom (MADAR's agent) signs in with its own key, never a person's password. Unset = gateway closed.
+  SHAGMOOM_API_KEY:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  // The Rasid account whose Center session Shagmoom may use.
+  SHAGMOOM_OWNER_EMAIL:z.string().email().transform(x=>x.toLowerCase()).optional(),
   RASID_AUTH_URL:z.string().url().default('https://api.sustaqua.com/api/v1/auth/login'),
   CURRENT_DATABASE_URL:z.string().optional(),
   STATEMENT_TIMEOUT_MS:z.coerce.number().default(15000),

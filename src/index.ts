@@ -22,6 +22,7 @@ import { coordinationPublicRoutes } from './routes/coordination-public.js';
 import { normalizeDevelopedLicenseRequestBody } from './services/street-normalization.js';
 import encroachmentRoutes from './routes/encroachments.js';
 import { collectorServiceRoutes } from './routes/collector-service.js';
+import { shagmoomRoutes } from './routes/shagmoom.js';
 import { startAffiliatedSheetBackgroundSync } from './services/dependent-sheet-sync.js';
 
 if (config.AUTO_MIGRATE === 'true') {
@@ -36,6 +37,7 @@ app.addHook('onRequest', async request => {
   const publicWriteRoutes = new Set(['/api/v1/auth/login','/api/v1/auth/password-reset/request','/api/v1/auth/password-reset/confirm']);
   const requestPath = request.url.split('?')[0] ?? request.url;
   if (publicWriteRoutes.has(requestPath)) return;
+  if (requestPath.startsWith('/shagmoom/')) return; // checks its own key on every route, GET included
   if (requestPath.startsWith('/api/v1/public/coordination/')) return; // public applicant page: rate-limited + token-bound inside the plugin
   if (requestPath.startsWith('/api/v1/developed-licenses/collector-jobs')) {
     const token = request.headers['x-collector-token'];
@@ -78,6 +80,7 @@ await app.register(coordinationPublicRoutes, { prefix: '/api/v1/public/coordinat
 // container (unless "Preserve Path Prefix" is enabled on the route), so the
 // paths this process actually receives are unprefixed (e.g. /feature11/run).
 await app.register(collectorServiceRoutes);
+await app.register(shagmoomRoutes, { prefix: '/shagmoom' });
 // Skip the main service's background jobs on the Collector Service component — same image,
 // but this instance exists only to serve /collector-service and shouldn't also run periodic
 // DB-polling jobs meant for the main component (extra, unnecessary load on a small instance

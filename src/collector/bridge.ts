@@ -48,6 +48,26 @@ export async function send(message: Record<string, unknown>): Promise<void> {
   await page.evaluate((m: unknown) => window.postMessage(m, '*'), { ...message, __rasidPlatformLookup: true, channel: CHANNEL });
 }
 
+export const centerIsConnected = () => centerConnected;
+
+/** Sends one Collector message and resolves with its own reply, for server-side callers. */
+export async function ask(type: string, extra: Record<string, unknown> = {}, replyType = `${type}-response`, timeoutMs = 60000): Promise<any> {
+  await getRelay(push, newEpoch); // launching starts a new cursor, so do it before remembering ours
+  const requestId = `srv-${randomUUID()}`, startEpoch = epoch, from = seq, until = Date.now() + timeoutMs;
+  await send({ ...extra, type, requestId });
+  for (;;) {
+    if (epoch !== startEpoch) throw Object.assign(new Error('أُعيد تشغيل المتصفح الداخلي. سجّل دخول المركز من جديد.'), { statusCode: 409 });
+    const hit = events.find(e => e.seq > from && (e.message as any)?.requestId === requestId && (e.message as any)?.type === replyType);
+    if (hit) return (hit.message as any).response;
+    const left = until - Date.now();
+    if (left <= 0) throw Object.assign(new Error('لم يرد الجامع خلال المهلة.'), { statusCode: 504 });
+    await new Promise<void>(resolve => {
+      const done = () => { clearTimeout(t); wake.off('event', done); resolve(); };
+      const t = setTimeout(done, left); wake.on('event', done);
+    });
+  }
+}
+
 export async function poll(clientEpoch: string, after: number, waitMs: number) {
   const pending = () => clientEpoch !== epoch || events.some(e => e.seq > after);
   if (!pending()) await new Promise<void>(resolve => {
