@@ -14,6 +14,7 @@ const schema=z.object({
   ALLOWED_ORIGINS:z.string().default('https://sustaqua.com,https://www.sustaqua.com,https://rasid-platform-2026.web.app,https://rasid-platform-2026.firebaseapp.com,http://127.0.0.1:8765'),
   API_ADMIN_TOKEN:z.string().min(16).optional(),
   COLLECTOR_INGEST_TOKEN:z.string().min(16).optional(),
+  COORD_HMAC_SECRET:z.string().min(16).optional(),
   CURRENT_DATABASE_URL:z.string().optional(),
   STATEMENT_TIMEOUT_MS:z.coerce.number().default(15000),
   AUTO_MIGRATE:z.enum(['true','false']).default('true'),
