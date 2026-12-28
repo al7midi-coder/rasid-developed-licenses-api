@@ -10,6 +10,10 @@ import { audit, canSaveToRasid, describeSaved, digits, fail, lookup, parse, rasi
 // submits once, and re-reads after. Nothing here ever submits a second time on its own.
 const ACTOR = 'شغموم (بأمر المالك)';
 const SUPERVISOR = /تحت\s*معالج[ةه]\s*الجه[ةه]\s*(?:المشرف[ةه]|ال[إا]شراف[يی][ةه])/u;
+const OWNER = /تحت\s*معالج[ةه]\s*الجه[ةه]\s*المالك[ةه]/u;
+/** Who has to decide now. The owner's acceptance passes the request on to the Center; the supervising body's closes the licence. */
+const stageOf = (status: string) => SUPERVISOR.test(status) ? 'supervisor' as const : OWNER.test(status) ? 'owner' as const : null;
+const RATINGS = z.array(z.number().int().min(1).max(5)).length(3);
 const KINDS = { after: 'بعد الإغلاق', before: 'قبل العمل', lab: 'تقرير المختبر', contractor: 'مرفق المقاول', consultant: 'مرفق الاستشاري', reason: 'سبب الحفر', unblock: 'رفع الحظر' } as const;
 const FIELDS = ['اسم المقاول', 'اسم الاستشاري', 'اسم المشروع', 'اسم الجهة المشرفة', 'اسم الشارع', 'الحي', 'نوع الحفر', 'نوع الخدمة', 'طول الرخصة', 'عرض المسار', 'عمق المسار', 'تاريخ إصدار الرخصة', 'تاريخ نهاية الرخصة', 'المختبر'];
 // Refusals the Collector gives before anything is sent. Every other error may have come after the submission.
@@ -56,7 +60,7 @@ function photos(view: Live, wanted: string[], finding = '') {
   });
 }
 
-type Pending = { id: string; licenseNumber: string; flowId: string; decision: Decision; reason: string; note: string; imageCodes: string[]; opinion?: Opinion; images: ReturnType<typeof photos>; status: string; at: number; state: 'awaiting_confirm' | 'executing' | 'done' | 'failed' | 'unknown' | 'cancelled'; prompt: string; warning?: string; batch?: string[] };
+type Pending = { stage?: 'owner' | 'supervisor' | null; id: string; licenseNumber: string; flowId: string; decision: Decision; reason: string; note: string; imageCodes: string[]; opinion?: Opinion; images: ReturnType<typeof photos>; status: string; at: number; ratings?: number[]; state: 'awaiting_confirm' | 'executing' | 'done' | 'failed' | 'unknown' | 'cancelled'; prompt: string; warning?: string; batch?: string[] };
 const decisions = new Map<string, Pending>();
 // Kept in memory only, so a restart locks again. Fixed length: using it does not extend it.
 let unlockedUntil = 0;
@@ -65,7 +69,7 @@ const unlocked = () => Date.now() < unlockedUntil;
 export const decisionAccess = () => !config.SHAGMOOM_DECISION_PIN ? { decisions: 'disabled', unlockedUntil: null } : unlocked() ? { decisions: 'open', unlockedUntil } : { decisions: 'pin_required', unlockedUntil: null };
 let busy = false, wrongPins: number[] = [];
 const PENDING_MS = 10 * 60 * 1000, LOCK_MS = 60 * 60 * 1000;
-const show = (d: Pending) => ({ ok: !['failed', 'unknown'].includes(d.state), decisionId: d.id, licenseNumber: d.licenseNumber, decision: d.decision, reason: d.reason || null, state: d.state, centerStatus: d.status, prompt: d.prompt, images: d.state === 'awaiting_confirm' ? d.images : [], warning: d.warning ?? null });
+const show = (d: Pending) => ({ ok: !['failed', 'unknown'].includes(d.state), decisionId: d.id, licenseNumber: d.licenseNumber, decision: d.decision, reason: d.reason || null, state: d.state, stage: d.stage ?? null, centerStatus: d.status, prompt: d.prompt, images: d.state === 'awaiting_confirm' ? d.images : [], warning: d.warning ?? null });
 
 function checkPin(pin: string) {
   const now = Date.now(); wrongPins = wrongPins.filter(t => now - t < LOCK_MS);
@@ -94,12 +98,29 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     return 'نُفذ القرار في المركز، لكن تعذر تحديث قاعدة راصد. حدّث حالة الرخصة من صفحة راصد.';
   }
 
+  /** The owner's acceptance is not a final decision, so it is saved the way the Rasid page saves it: status only, no closure event. */
+  async function saveForwarded(d: Pending, supervisor: boolean) {
+    const saved = await savedLicense(d.licenseNumber);
+    if (!saved) return 'الرخصة غير محفوظة ضمن الرخص التابعة في راصد، فلم تُحدَّث حالتها هناك.';
+    const internalStatus = supervisor ? 'تحت الإجراء' : 'تحت معالجة جهة أخرى', closureRequestStatus = supervisor ? d.status : 'تحت معالجة المركز', licenseNumber = String(saved.license_number);
+    const r = await rasid('/developed-licenses/google-sheet/commit', { rows: [{ licenseNumber, dependency: 'تابع', department: saved.department || undefined, internalStatus, closureRequestStatus, rawData: { 'رقم الرخصة': licenseNumber, 'حالة طلب الإغلاق': closureRequestStatus, 'الحالة': internalStatus } }] }, { timeoutMs: 60000 });
+    if (r.status !== 200) return 'نُفذ القرار في المركز، لكن تعذر تحديث قاعدة راصد. حدّث حالة الرخصة من صفحة راصد.';
+    return r.data?.sheetSynced === false ? 'تحدّثت قاعدة راصد، وتعذر تحديث شيت الجامع.' : undefined;
+  }
+
   async function execute(d: Pending) {
     try {
       const wanted = DECISIONS[d.decision];
-      const r = await ask('closure-action-start', { licenseNumber: d.licenseNumber, permitClosureRequestId: d.flowId, decision: wanted, rejectionReason: d.decision === 'return' ? d.reason : '', attachments: [] }, 'closure-action-ack', 180000);
+      const r = await ask('closure-action-start', { licenseNumber: d.licenseNumber, permitClosureRequestId: d.flowId, decision: wanted, rejectionReason: d.decision === 'return' ? d.reason : '', attachments: [], ratings: (d.ratings ?? []).map((rate, i) => ({ permitRateId: i + 1, rate })) }, 'closure-action-ack', 180000);
       d.status = String(r?.centerStatus || r?.currentStatus || d.status);
       const actual = String(r?.centerDecision || '');
+      if (r?.ok && r.intermediate) {
+        // Already with the Center before we sent anything: report it, and never call a return done.
+        if (r.alreadyApplied) { d.state = 'failed'; d.prompt = `الرخصة ${d.licenseNumber} حالتها الآن «${d.status}». لم أنفذ قرارًا جديدًا.`; return; }
+        d.state = 'done'; d.prompt = `تم قبول طلب الرخصة ${d.licenseNumber} من الجهة المالكة وإحالته. حالته الآن «${d.status}»، ولم تُغلق الرخصة بعد.`;
+        d.warning = await saveForwarded(d, SUPERVISOR.test(d.status)).catch(() => 'نُفذ القرار في المركز، لكن تعذر تحديث قاعدة راصد.');
+        return;
+      }
       if (!r?.ok || !['مقبول', 'مرفوض'].includes(actual)) {
         // Sent but not proven is not a failure: saying "failed" would invite a second submission.
         const refused = NOT_SENT.has(String(r?.code)) || (Number(r?.httpStatus) >= 400 && Number(r?.httpStatus) < 500);
@@ -123,18 +144,20 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
 
   /** The same decision on several licences, one after another. Each one is read from the Center again first. */
   async function executeBatch(all: Pending) {
-    const done: string[] = [], other: string[] = [], warnings: string[] = [], numbers = all.batch!;
+    const done: string[] = [], forwarded: string[] = [], other: string[] = [], warnings: string[] = [], numbers = all.batch!;
     let stopped = '';
     for (const [i, licenseNumber] of numbers.entries()) {
-      all.prompt = `نفذت ${done.length} من ${numbers.length}…`;
+      all.prompt = `نفذت ${done.length + forwarded.length} من ${numbers.length}…`;
       try {
         await requireCenter();
         const v = await readLive(licenseNumber);
-        if (!SUPERVISOR.test(v.status)) { other.push(`${licenseNumber}: حالتها «${v.status || 'غير محددة'}»، فلم أنفذ عليها شيئًا`); continue; }
+        const stage = stageOf(v.status);
+        if (stage === 'owner' && all.decision === 'accept' && !all.ratings) { other.push(`${licenseNumber}: تحت معالجة الجهة المالكة، وقبولها يحتاج تقييم المقاول. أرسل «اقبل ${licenseNumber}»`); continue; }
+        if (!stage) { other.push(`${licenseNumber}: حالتها «${v.status || 'غير محددة'}»، فلم أنفذ عليها شيئًا`); continue; }
         const told = reviews.get(keyOf(licenseNumber)), seen = told?.view.flowId === v.flowId ? told : undefined;
-        const d: Pending = { ...all, id: randomUUID(), batch: undefined, licenseNumber, flowId: v.flowId, status: v.status, imageCodes: seen?.imageCodes ?? [], opinion: seen?.opinion, state: 'executing' };
+        const d: Pending = { ...all, id: randomUUID(), batch: undefined, stage, licenseNumber, flowId: v.flowId, status: v.status, imageCodes: seen?.imageCodes ?? [], opinion: seen?.opinion, state: 'executing' };
         await execute(d);
-        if (d.state === 'done' && !/قرار في المركز من قبل/.test(d.prompt)) done.push(licenseNumber); else other.push(d.prompt);
+        if (d.state === 'done' && !/قرار في المركز من قبل/.test(d.prompt)) (stage === 'owner' && all.decision === 'accept' ? forwarded : done).push(licenseNumber); else other.push(d.prompt);
         if (d.warning) warnings.push(`${licenseNumber}: ${d.warning}`);
         // An unknown result means the connection cannot be trusted: going on could repeat it for the rest.
         if (d.state === 'unknown') { stopped = numbers.slice(i + 1).join('، '); break; }
@@ -143,10 +166,10 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
         other.push(`${licenseNumber}: لم أصل للمركز، فلم أنفذ عليها شيئًا`); stopped = numbers.slice(i + 1).join('، '); break;
       }
     }
-    all.state = done.length || !stopped ? 'done' : 'failed';
-    all.prompt = [`${all.decision === 'accept' ? 'تم قبول وإغلاق' : 'تمت إعادة'} (${done.length}) من (${numbers.length}) رخصة.`, done.length ? done.join('، ') : '', ...other.map(x => '• ' + x), stopped ? `توقفت احتياطًا، ولم أبدأ في: ${stopped}` : ''].filter(Boolean).join('\n');
+    all.state = done.length + forwarded.length || !stopped ? 'done' : 'failed';
+    all.prompt = [done.length || !forwarded.length ? `${all.decision === 'accept' ? 'تم قبول وإغلاق' : 'تمت إعادة'} (${done.length}) من (${numbers.length}) رخصة.` : '', done.join('، '), forwarded.length ? `تم قبول وإحالة (${forwarded.length}) من (${numbers.length}) رخصة إلى المركز، ولم تُغلق بعد.\n${forwarded.join('، ')}` : '', ...other.map(x => '• ' + x), stopped ? `توقفت احتياطًا، ولم أبدأ في: ${stopped}` : ''].filter(Boolean).join('\n');
     if (warnings.length) all.warning = warnings.slice(0, 10).join('\n');
-    await audit('closure.batch', `${all.decision} ${done.length}/${numbers.length}`);
+    await audit('closure.batch', `${all.decision} ${done.length + forwarded.length}/${numbers.length}`);
   }
 
   app.post('/review', async request => {
@@ -160,7 +183,7 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     });
     for (const [k, x] of reviews) if (Date.now() - x.at > 24 * 60 * 60 * 1000) reviews.delete(k);
     reviews.set(keyOf(licenseNumber), { at: Date.now(), view: v, imageCodes: [] });
-    return { ok: true, ...v, canDecide: SUPERVISOR.test(v.status), ...decisionAccess() };
+    return { ok: true, ...v, stage: stageOf(v.status), canDecide: Boolean(stageOf(v.status)), ...decisionAccess() };
   });
 
   // The agent's view goes to the owner here, before the decision, so accuracy is measured honestly.
@@ -199,13 +222,15 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
 
   app.post('/decision/prepare', async request => {
     const b = parse(z.object({
-      licenseNumber: licenseNo, decision: z.enum(['accept', 'return']), reason: z.string().trim().max(500).default(''), note: z.string().trim().max(1000).default(''), imageCodes: codes
+      licenseNumber: licenseNo, decision: z.enum(['accept', 'return']), reason: z.string().trim().max(500).default(''), note: z.string().trim().max(1000).default(''), imageCodes: codes, ratings: RATINGS.optional()
     }).strict(), request.body);
     if (!config.SHAGMOOM_DECISION_PIN) throw fail('القبول والإعادة مقفلة. يلزم أن يضع المالك SHAGMOOM_DECISION_PIN في إعدادات الخادم.', 403);
     if (b.decision === 'return' && b.reason.length < 3) return { ok: true, state: 'input_required', fields: ['reason'], prompt: 'وش سبب الإعادة؟ سيظهر للمقاول.' };
     await requireCenter();
     const v = await readLive(b.licenseNumber);
-    if (!SUPERVISOR.test(v.status)) return { ok: false, state: 'not_allowed', centerStatus: v.status, prompt: `حالة الرخصة ${b.licenseNumber} «${v.status || 'غير محددة'}»، وليست تحت معالجة الجهة المشرفة. لم يُنفذ شيء.` };
+    const stage = stageOf(v.status), forward = stage === 'owner' && b.decision === 'accept', ratings = forward ? b.ratings : undefined;
+    if (!stage) return { ok: false, state: 'not_allowed', centerStatus: v.status, prompt: `حالة الرخصة ${b.licenseNumber} «${v.status || 'غير محددة'}»، وليست تحت معالجة الجهة المالكة أو المشرفة. لم يُنفذ شيء.` };
+    if (forward && !ratings) return { ok: true, state: 'input_required', fields: ['ratings'], prompt: `الرخصة ${b.licenseNumber} تحت معالجة الجهة المالكة، والمركز يطلب تقييم المقاول لقبولها.\nأرسل ثلاثة أرقام من 1 إلى 5 بترتيب معايير المركز، مثل: 5 4 5` };
     const seen = reviews.get(keyOf(b.licenseNumber)), told = seen?.view.flowId === v.flowId ? seen : undefined;
     const imageCodes = b.imageCodes.length ? b.imageCodes : told?.imageCodes ?? [];
     const images = photos(v, imageCodes, b.decision === 'return' ? b.reason : '');
@@ -213,20 +238,20 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     for (const [id, d] of decisions) if (d.state === 'awaiting_confirm' ? d.licenseNumber === b.licenseNumber || Date.now() - d.at > PENDING_MS : Date.now() - d.at > 24 * LOCK_MS) decisions.delete(id);
     const place = [v.details['اسم المقاول'], v.details['اسم الشارع']].filter(Boolean).join('، ');
     const savable = await canSaveToRasid();
-    const d: Pending = { id: randomUUID(), ...b, imageCodes, images, opinion: told?.opinion, flowId: v.flowId, status: v.status, at: Date.now(), state: 'awaiting_confirm', prompt: `الرخصة ${b.licenseNumber}${place ? ` (${place})` : ''}\nالقرار: ${b.decision === 'accept' ? 'قبول وإغلاق' : 'إعادة للمقاول'}${b.reason && b.decision === 'return' ? `\nالسبب: ${b.reason}` : ''}\n${unlocked() ? 'أنفذ؟ (نعم / لا)' : 'للتنفيذ أرسل رمزك السري. يبقى مفتوحًا 8 ساعات.'} لا يمكن التراجع بعد التنفيذ.${savable ? '' : '\nتنبيه: القرار ينفذ في المركز فقط، وحالته في راصد لن تتحدث تلقائيًا.'}` };
+    const d: Pending = { id: randomUUID(), ...b, stage, ratings, imageCodes, images, opinion: told?.opinion, flowId: v.flowId, status: v.status, at: Date.now(), state: 'awaiting_confirm', prompt: `الرخصة ${b.licenseNumber}${place ? ` (${place})` : ''}\nالقرار: ${forward ? `قبول الجهة المالكة وإحالة الطلب إلى المركز (لا يغلق الرخصة)\nتقييم المقاول: ${ratings!.join('، ')}` : b.decision === 'accept' ? 'قبول وإغلاق' : 'إعادة للمقاول'}${b.reason && b.decision === 'return' ? `\nالسبب: ${b.reason}` : ''}\n${unlocked() ? 'أنفذ؟ (نعم / لا)' : 'للتنفيذ أرسل رمزك السري. يبقى مفتوحًا 8 ساعات.'} لا يمكن التراجع بعد التنفيذ.${savable ? '' : '\nتنبيه: القرار ينفذ في المركز فقط، وحالته في راصد لن تتحدث تلقائيًا.'}` };
     decisions.set(d.id, d);
     return { ...show(d), pinRequired: !unlocked(), expiresInMs: PENDING_MS };
   });
 
   app.post('/decision/prepare-batch', async request => {
-    const b = parse(z.object({ licenseNumbers: z.array(licenseNo).min(1).max(100), decision: z.enum(['accept', 'return']), reason: z.string().trim().max(500).default('') }).strict(), request.body);
+    const b = parse(z.object({ licenseNumbers: z.array(licenseNo).min(1).max(100), decision: z.enum(['accept', 'return']), reason: z.string().trim().max(500).default(''), ratings: RATINGS.optional() }).strict(), request.body);
     if (!config.SHAGMOOM_DECISION_PIN) throw fail('القبول والإعادة مقفلة. يلزم أن يضع المالك SHAGMOOM_DECISION_PIN في إعدادات الخادم.', 403);
     if (b.decision === 'return' && b.reason.length < 3) return { ok: true, state: 'input_required', fields: ['reason'], prompt: 'وش سبب الإعادة؟ سيظهر للمقاول في كل هذه الرخص.' };
     await requireCenter(); const numbers = [...new Map(b.licenseNumbers.map(n => [keyOf(n), n])).values()], unseen = numbers.filter(n => !reviews.has(keyOf(n)));
     await audit('closure.prepare', `${numbers.length} licences:${b.decision}`);
     for (const [id, d] of decisions) if (d.state === 'awaiting_confirm') decisions.delete(id);
     const savable = await canSaveToRasid();
-    const d: Pending = { id: randomUUID(), licenseNumber: '', batch: numbers, decision: b.decision, reason: b.reason, note: '', flowId: '', imageCodes: [], images: [], status: '', at: Date.now(), state: 'awaiting_confirm', prompt: [`${b.decision === 'accept' ? 'قبول وإغلاق' : 'إعادة للمقاول'}: (${numbers.length}) رخصة`, numbers.join('، '), b.decision === 'return' ? `السبب: ${b.reason}` : '',
+    const d: Pending = { id: randomUUID(), licenseNumber: '', batch: numbers, ratings: b.decision === 'accept' ? b.ratings : undefined, decision: b.decision, reason: b.reason, note: '', flowId: '', imageCodes: [], images: [], status: '', at: Date.now(), state: 'awaiting_confirm', prompt: [`${b.decision === 'accept' ? 'قبول وإغلاق' : 'إعادة للمقاول'}: (${numbers.length}) رخصة`, numbers.join('، '), b.decision === 'return' ? `السبب: ${b.reason}` : b.ratings ? `اللي تحت معالجة الجهة المالكة تُحال إلى المركز ولا تُغلق، بتقييم المقاول نفسه لكل منها: ${b.ratings.join('، ')}` : '',
       unseen.length && b.decision === 'accept' ? `تنبيه: لم نراجع صور (${unseen.length}) منها.` : '', savable ? '' : 'تنبيه: القرار ينفذ في المركز فقط، وحالته في راصد لن تتحدث تلقائيًا.', `${unlocked() ? 'أنفذ؟ (نعم / لا)' : 'للتنفيذ أرسل رمزك السري. يبقى مفتوحًا 8 ساعات.'} لا يمكن التراجع بعد التنفيذ.`].filter(Boolean).join('\n') };
     decisions.set(d.id, d);
     return { ...show(d), pinRequired: !unlocked(), expiresInMs: PENDING_MS };
