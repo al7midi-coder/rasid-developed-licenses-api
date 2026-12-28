@@ -79,11 +79,11 @@ async function runCenterAction(msg){
     const ownerStage=owner(before.closureStatus);
     if(!ownerStage&&!supervisor(before.closureStatus))return {ok:false,requestId,error:`حالة الطلب في المركز «${safe(before.closureStatus)||'غير محددة'}» ليست تحت معالجة الجهة المالكة أو الجهة المشرفة؛ لم يتم تنفيذ أي قرار.`,code:'CENTER_STATE_CHANGED',centerStatus:before.closureStatus};
     const reject=decision==='مرفوض';
-    if(ownerStage&&reject)return {ok:false,requestId,error:'يتعذر حالياً معالجة طلبك، ونأمل منكم رفض الطلب عبر بوابة المركز',code:'OWNER_REJECT_CONTRACT_MISSING',centerStatus:before.closureStatus};
-    if(ownerStage&&attachments.length)return {ok:false,requestId,error:'قبول الجهة المالكة لا يدعم المرفقات في العقد الموثق؛ لم يتم تنفيذ أي قرار.',code:'OWNER_ATTACHMENT_UNSUPPORTED',centerStatus:before.closureStatus};
+    if(ownerStage&&attachments.length)return {ok:false,requestId,error:'قرار الجهة المالكة لا يدعم المرفقات؛ لم يتم تنفيذ أي قرار.',code:'OWNER_ATTACHMENT_UNSUPPORTED',centerStatus:before.closureStatus};
     // Owner acceptance requires the user's own rating (3 criteria, 1..5). No defaults are ever sent.
+    // The Center's return form is the same for the owner and the supervising body (actionType 3 with a reason), without a rating.
     let ratings;
-    if(ownerStage){
+    if(ownerStage&&!reject){
       const raw=Array.isArray(msg?.ratings)?msg.ratings:[];
       const byId=new Map(raw.map(x=>[Number(x?.permitRateId),Number(x?.rate)]));
       const okAll=[1,2,3].every(id=>Number.isInteger(byId.get(id))&&byId.get(id)>=1&&byId.get(id)<=5);
@@ -107,27 +107,31 @@ async function runCenterAction(msg){
       try{after=await readFlowInSession(permitClosureRequestId,licenseNumber);}catch{}
       const moved=after&&terminalResult(after,decision,requestId);
       if(moved)return moved;
-      return {...sent,ok:false,requestId,centerStatus:safe(after?.closureStatus||before.closureStatus),permitClosureRequestId,licenseNumber};
+      if(ownerStage&&!reject&&after&&(centerReview(after.closureStatus)||supervisor(after.closureStatus)))return {ok:true,requestId,intermediate:true,ownerAccepted:true,ownerStage:true,ratings,requestedDecision:decision,decision:'',centerDecision:'',currentStatus:safe(after.closureStatus),centerStatus:safe(after.closureStatus),centerReason:safe(after.centerReason),permitClosureRequestId,licenseNumber,submitted:true,source:'owner-learned-changeStatus+flow-reread'};
+      // Shown only after a refusal: the Center lists what this account may do on this request.
+      const actions=flowData(before.payload)?.activePersona?.actions,need=reject?'REJECT_REQUEST_CLOUSRE':'ACCEPT_REQUEST_CLOUSRE';
+      const hint=Array.isArray(actions)&&!actions.includes(need)?` المركز لا يعرض لحسابك صلاحية ${reject?'إعادة':'قبول'} هذا الطلب.`:'';
+      return {...sent,ok:false,requestId,error:`${safe(sent?.error)||'تعذر تنفيذ القرار في المركز.'}${hint}`,centerStatus:safe(after?.closureStatus||before.closureStatus),permitClosureRequestId,licenseNumber};
     }
     await sleep(900);
     after=await readFlowInSession(permitClosureRequestId,licenseNumber);
     const movedTo=safe(after?.closureStatus),code=closureCode(after?.payload);
     const base={requestId,requestedDecision:decision,currentStatus:movedTo,centerStatus:movedTo,centerReason:safe(after?.centerReason),permitClosureRequestId:safe(after?.closureOrderNumber)||permitClosureRequestId,licenseNumber:safe(after?.licenseNumber)||licenseNumber,submitted:true,pageVerified:true,pageRead:false,attachmentFileIds,httpStatus:sent.httpStatus};
-    if(ownerStage){
+    if(ownerStage&&!reject){
       if(centerReview(movedTo)||supervisor(movedTo))return {ok:true,...base,intermediate:true,ownerAccepted:true,ownerStage:true,ratings,decision:'',centerDecision:'',message:`تم قبول طلب اغلاق الرخصة رقم ${licenseNumber} وتم احالتها الى المركز`,source:'owner-learned-changeStatus+flow-reread'};
       return {ok:false,...base,error:`تم إرسال قبول الجهة المالكة لكن لم يثبت انتقال الطلب إلى المركز؛ الحالة الحالية «${movedTo||'غير محددة'}».`,code:'OWNER_STAGE_UNVERIFIED'};
     }
-    const finalDecision=decisionFromStatus(movedTo)||(code===7?'مقبول':code===16?'مرفوض':'');
+    const finalDecision=decisionFromStatus(movedTo)||(code===7?'مقبول':code===16||(ownerStage&&(code===12||code===19))?'مرفوض':'');
     if(finalDecision===decision){
-      return {ok:true,...base,decision,centerDecision:decision,centerApplied:true,alreadyApplied:false,closureStatusCode:code,
+      return {ok:true,...base,ownerStage,decision,centerDecision:decision,centerApplied:true,alreadyApplied:false,closureStatusCode:code,
         message:reject?`تم إعادة طلب اغلاق الرخصة رقم ${licenseNumber} إلى المقاول لتصحيح الملاحظات : "${rejectionReason}"`:`تم قبول طلب اغلاق الرخصة رقم ${licenseNumber} وتم اغلاق الرخصة`,
-        source:'supervisor-learned-changeStatus+flow-reread'};
+        source:'closure-changeStatus+flow-reread'};
     }
-    return {ok:false,...base,error:`تم إرسال القرار لكن حالة الطلب بعد إعادة القراءة «${movedTo||'غير محددة'}» لا تطابق القرار المطلوب؛ لم تُحدَّث راصد.`,code:'SUPERVISOR_DECISION_UNVERIFIED',closureStatusCode:code};
+    return {ok:false,...base,error:`تم إرسال القرار لكن حالة الطلب بعد إعادة القراءة «${movedTo||'غير محددة'}» لا تطابق القرار المطلوب؛ لم تُحدَّث راصد.`,code:ownerStage?'OWNER_STAGE_UNVERIFIED':'SUPERVISOR_DECISION_UNVERIFIED',closureStatusCode:code};
   }catch(e){return {ok:false,requestId,error:String(e?.message||e),code:String(e?.code||'CENTER_ACTION_FAILED'),centerResponse:e?.centerResponse||null};}
 }
 async function executeOnce(msg){const requestId=safe(msg?.requestId)||`CLOSURE-${Date.now()}-${Math.random().toString(36).slice(2,8)}`;const existing=actionRuns.get(requestId);if(existing)return existing.promise||existing.result;const record={createdAt:Date.now(),promise:null,result:null};record.promise=runCenterAction({...msg,requestId}).then(result=>{record.result=result;record.promise=null;return result;}).catch(e=>{const result={ok:false,requestId,error:String(e?.message||e),code:'CENTER_ACTION_FAILED'};record.result=result;record.promise=null;return result;});actionRuns.set(requestId,record);for(const [id,x] of actionRuns)if(Date.now()-Number(x.createdAt||0)>10*60*1000)actionRuns.delete(id);return record.promise;}
 async function deliverResult(sender,requestId,result){const tabId=Number(sender?.tab?.id);if(!Number.isInteger(tabId))return false;try{await chrome.tabs.sendMessage(tabId,{type:RESULT_TYPE,requestId,result});return true;}catch{return false;}}
 chrome.runtime.onMessage.addListener((msg,sender,sendResponse)=>{if(msg?.type!==ACTION_TYPE)return;const requestId=safe(msg?.requestId)||`CLOSURE-${Date.now()}-${Math.random().toString(36).slice(2,8)}`;try{sendResponse({ok:true,accepted:true,pending:true,requestId});}catch{}executeOnce({...msg,requestId}).then(result=>deliverResult(sender,requestId,result)).catch(e=>deliverResult(sender,requestId,{ok:false,requestId,error:String(e?.message||e),code:'CENTER_ACTION_FAILED'}));return false;});
-Object.defineProperty(globalThis,'RasidClosureActionBackground',{configurable:true,enumerable:false,value:{version:'0.27.79',ACTION_TYPE,RESULT_TYPE,executeOnce}});
+Object.defineProperty(globalThis,'RasidClosureActionBackground',{configurable:true,enumerable:false,value:{version:'0.27.108',ACTION_TYPE,RESULT_TYPE,executeOnce}});
 })();

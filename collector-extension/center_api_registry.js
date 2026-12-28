@@ -162,6 +162,7 @@ const registry=Object.freeze({
     authContexts:['api:v2','role:OWNER:flow','role:SUPERVISOR:flow','default']
   }),
   // Learned from Rasid-Closure-Learning recordings (supervisor: accept/return, with/without attachment).
+  // 0.27.108: the Center's own page uses this one return form for the owner stage too.
   'closure.attachment.upload':Object.freeze({
     method:'POST',
     path:()=>'/gateway/prmt-be/V2/api/permit/files/upload-files',

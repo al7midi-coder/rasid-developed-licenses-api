@@ -165,7 +165,9 @@ async function sorted(): Promise<Row[]> {
   return (await gather()).rows.map(r => { const m = manual.get(r.number); return m ? { ...r, dependency: m.dependency, department: m.department ?? '', manual: true } : r; });
 }
 const byDepartment = (rows: Row[]) => Object.fromEntries(DEPARTMENTS.map(d => [d, rows.filter(r => r.department === d).length]));
-const closable = (r: Row) => r.dependency === 'تابع' && /تحت معالجه الجهه (المشرفه|الاشرافيه)/.test(norm(pick(r, 'حالة طلب الإغلاق')));
+const closable = (r: Row) => r.dependency === 'تابع' && /تحت معالجه الجهه (المشرفه|الاشرافيه|المالكه)/.test(norm(pick(r, 'حالة طلب الإغلاق')));
+// Accepting these needs a rating of the contractor and passes the request on to the Center instead of closing the licence.
+const ownerStage = (rows: Row[]) => rows.filter(r => closable(r) && /المالكه/.test(norm(pick(r, 'حالة طلب الإغلاق')))).map(r => r.number);
 const describe = (r: Row) => ({ licenseNumber: r.number, contractor: pick(r, 'اسم المقاول'), work: pick(r, 'وصف العمل', 'اسم المشروع'), street: pick(r, 'اسم الشارع') });
 
 async function summary() {
@@ -181,13 +183,13 @@ async function summary() {
         ...(before ? [`محالة من قبل: ${before}`] : []), ...(refer.length ? [`تابعة وتحت إجراءات الإغلاق ولم تُحل: ${refer.length}`] : [])];
     if (open.length && !one) lines.push(`غير معروفة التبعية: ${open.length} (بلا إحداثيات، أو تابعة وليست قرب مسار أي إدارة)`);
     lines.push(...some('غير موجودة في المركز', list.missing), ...some('ما اكتمل التحقق منها', list.unverified));
-    return { ok: true, state: 'ready', source: 'list', version, total: rows.length, toRefer: refer.length, departments: counts, closable: ready.map(r => r.number), unresolved: open.map(describe), prompt: lines.join('\n') };
+    return { ok: true, state: 'ready', source: 'list', version, total: rows.length, toRefer: refer.length, departments: counts, closable: ready.map(r => r.number), ownerStage: ownerStage(ready), unresolved: open.map(describe), prompt: lines.join('\n') };
   }
   const lines = [`المجلوب: ${rows.length} رخصة`, `ستُحال: ${refer.length}`, ...DEPARTMENTS.map(d => `• ${d}: ${counts[d]}`), `غير تابعة: ${rows.filter(r => r.dependency === 'غير تابع').length}`];
   if (incomplete) lines.unshift('تنبيه: الجلب ناقص، فبعض الرخص لم تصل من المركز.');
   if (outside.length) lines.push(`تابعة ولن تُحال (بلا إدارة فرعية أو حالتها تغيرت): ${outside.length}`);
   if (open.length) lines.push(`غير مفسرة وتحتاج تحديدك: ${open.length}`);
-  return { ok: true, state: 'ready', version, total: rows.length, toRefer: refer.length, departments: counts, closable: rows.filter(closable).map(r => r.number), unresolved: open.map(describe), prompt: lines.join('\n') };
+  return { ok: true, state: 'ready', version, total: rows.length, toRefer: refer.length, departments: counts, closable: rows.filter(closable).map(r => r.number), ownerStage: ownerStage(rows), unresolved: open.map(describe), prompt: lines.join('\n') };
 }
 
 /** The Collector writes Riyadh time without a zone; the server's own clock is UTC. */
