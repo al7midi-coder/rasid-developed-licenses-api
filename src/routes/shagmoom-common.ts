@@ -70,7 +70,7 @@ export function describeSaved(row: any) {
 
 /** Logs, once at start, what the gateway can actually reach. Booleans and counts only. */
 export async function selfCheck() {
-  const ok = (p: Promise<unknown>) => p.then(() => true, () => false);
-  const [read, write, tables] = await Promise.all([ok(rasidRead('/developed-licenses/summary')), canSaveToRasid(), ok(auditTable())]);
-  console.log(JSON.stringify({ selfCheck: 'shagmoom', rasidRead: read, rasidWrite: write, ownTables: tables, key: Boolean(config.SHAGMOOM_API_KEY), owner: Boolean(config.SHAGMOOM_OWNER_EMAIL), pin: Boolean(config.SHAGMOOM_DECISION_PIN), proxy: Boolean(config.CENTER_PROXY_SERVER) }));
+  const [read, write, tables] = await Promise.all([rasid('/developed-licenses/summary'), rasid('/shagmoom-write-check', {}), auditTable().then(() => true, () => false)]);
+  // write 404 = token accepted (the path does not exist); 401 = this component's API_ADMIN_TOKEN differs from the main one's.
+  console.log(JSON.stringify({ selfCheck: 'shagmoom', rasidRead: read.status, rasidWrite: write.status, ownTables: tables, key: Boolean(config.SHAGMOOM_API_KEY), owner: Boolean(config.SHAGMOOM_OWNER_EMAIL), pin: Boolean(config.SHAGMOOM_DECISION_PIN), proxy: Boolean(config.CENTER_PROXY_SERVER) }));
 }
