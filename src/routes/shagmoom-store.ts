@@ -29,7 +29,8 @@ const request = z.discriminatedUnion('op', [
   z.object({ op: z.literal('hasImage'), code: z.string().max(24) }),
   z.object({ op: z.literal('seen'), flowIds: z.array(z.string().max(40)).max(200) }),
   z.object({ op: z.literal('accuracy') }),
-  z.object({ op: z.literal('closureQueue') })
+  z.object({ op: z.literal('closureQueue') }),
+  z.object({ op: z.literal('saved'), licenseNumbers: z.array(z.string().max(120)).min(1).max(2000) })
 ]);
 
 export async function shagmoomStoreRoutes(app: FastifyInstance) {
@@ -64,6 +65,8 @@ export async function shagmoomStoreRoutes(app: FastifyInstance) {
           FROM developed_licenses.source_licenses s JOIN developed_licenses.licenses l ON l.license_number = s.license_number
           ORDER BY s.license_number, l.updated_at DESC) q
         WHERE closure_status LIKE '%تحت معالجة الجهة%'`)).rows };
+      // Rasid's saved classification of these licences; old numbers are stored with or without leading zeros.
+      case 'saved': return { ok: true, rows: (await pool.query(`SELECT license_number,dependency,department,status FROM developed_licenses.licenses WHERE ltrim(license_number,'0')=ANY($1)`, [q.licenseNumbers.map(n => n.replace(/^0+/, ''))])).rows };
       case 'accuracy': {
         // How often the agent's recommendation matched the owner's decision: all time, and the latest 100.
         const judged = `SELECT decision,agent_recommendation AS rec FROM ${T} WHERE source='decision' AND agent_recommendation IS NOT NULL ORDER BY created_at DESC`;
