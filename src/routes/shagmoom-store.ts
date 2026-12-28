@@ -28,7 +28,8 @@ const request = z.discriminatedUnion('op', [
   z.object({ op: z.literal('get'), id: z.string().uuid() }),
   z.object({ op: z.literal('hasImage'), code: z.string().max(24) }),
   z.object({ op: z.literal('seen'), flowIds: z.array(z.string().max(40)).max(200) }),
-  z.object({ op: z.literal('accuracy') })
+  z.object({ op: z.literal('accuracy') }),
+  z.object({ op: z.literal('closureQueue') })
 ]);
 
 export async function shagmoomStoreRoutes(app: FastifyInstance) {
@@ -53,6 +54,16 @@ export async function shagmoomStoreRoutes(app: FastifyInstance) {
       case 'get': return { ok: true, lesson: (await pool.query(`SELECT * FROM ${T} WHERE id=$1`, [q.id])).rows[0] ?? null };
       case 'hasImage': return { ok: true, found: Boolean((await pool.query(`SELECT 1 FROM ${T} WHERE $1=ANY(image_codes) LIMIT 1`, [q.code])).rowCount) };
       case 'seen': return { ok: true, flowIds: (await pool.query(`SELECT DISTINCT flow_id FROM ${T} WHERE flow_id=ANY($1) AND source<>'note'`, [q.flowIds])).rows.map(r => r.flow_id) };
+      // The licences of the page «إغلاق التراخيص | مطور»: saved ones whose closure request is with the owner or the supervising body.
+      case 'closureQueue': return { ok: true, rows: (await pool.query(`
+        SELECT * FROM (
+          SELECT DISTINCT ON (s.license_number) s.license_number, COALESCE(l.closure_request_status, s.raw_payload->>'حالة طلب الإغلاق') AS closure_status,
+            COALESCE(l.dependency, s.raw_payload->>'التبعية') AS dependency, COALESCE(l.department, s.raw_payload->>'الإدارة', s.raw_payload->>'الادارة') AS department,
+            COALESCE(NULLIF(l.contractor,''), s.raw_payload->>'اسم المقاول') AS contractor, COALESCE(NULLIF(l.street_name,''), NULLIF(l.route_name,''), s.raw_payload->>'اسم الشارع') AS street,
+            COALESCE(l.closure_order_number, s.raw_payload->>'رقم أمر الإغلاق') AS closure_number, COALESCE(l.processing_deadline::text, s.raw_payload->>'انتهاء فترة المعالجة') AS deadline, l.updated_at
+          FROM developed_licenses.source_licenses s JOIN developed_licenses.licenses l ON l.license_number = s.license_number
+          ORDER BY s.license_number, l.updated_at DESC) q
+        WHERE closure_status LIKE '%تحت معالجة الجهة%'`)).rows };
       case 'accuracy': {
         // How often the agent's recommendation matched the owner's decision: all time, and the latest 100.
         const judged = `SELECT decision,agent_recommendation AS rec FROM ${T} WHERE source='decision' AND agent_recommendation IS NOT NULL ORDER BY created_at DESC`;
