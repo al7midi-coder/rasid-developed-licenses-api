@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ask } from '../collector/bridge.js';
 import { config } from '../config.js';
 
 // 4xx only: DigitalOcean replaces the body of 5xx replies, which would hide the reason.
@@ -41,6 +42,16 @@ const read = async (path: string) => {
 };
 export const rasidRead = read;
 
+/** Reads licences from the Center now. `fast` is feature 1 (closure requests only); otherwise feature 4, which also searches the permits list. */
+export async function lookup(licenseNumbers: string[], fast = true, timeoutMs = 90000): Promise<any[]> {
+  const failed = () => fail('تعذر البحث عن الرخصة في المركز. حاول بعد قليل.', 409);
+  return ask('start', { licenseNumbers }, m => {
+    if (m.type === 'ack' && m.response && !m.response.ok) throw failed();
+    if (m.event?.type === 'target-lookup-error') throw failed();
+    if (m.event?.type === 'target-lookup-done') return m.event.rows || [];
+  }, timeoutMs, fast ? 'F1CHK-' : 'F4-');
+}
+
 let mayWrite = false;
 /** Whether the main API accepts this component's token, asked on a path that does not exist so nothing is written. */
 export async function canSaveToRasid() {
@@ -48,7 +59,7 @@ export async function canSaveToRasid() {
   return mayWrite;
 }
 
-const bare = (v: unknown) => digits(String(v ?? '')).replace(/^0+/, '');
+export const bare = (v: unknown) => digits(String(v ?? '')).replace(/^0+/, '');
 /** Rasid's saved copy of a dependent licence, or null. */
 export async function savedLicense(licenseNumber: string) {
   const { rows } = await read(`/developed-licenses/licenses?pageSize=50&search=${encodeURIComponent(licenseNumber.replace(/^0+/, ''))}`);
