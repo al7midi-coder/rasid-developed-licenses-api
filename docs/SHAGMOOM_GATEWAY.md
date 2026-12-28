@@ -10,6 +10,8 @@
 |---|---|
 | `GET /status` | اتصال المركز ووقت انتهاء الجلسة والميزات |
 | `GET /summary` | أعداد الرخص التابعة |
+| `GET /closure-queue` | بيان صفحة «إغلاق التراخيص \| مطور» من قاعدة راصد، بلا اتصال بالمركز. فلاتر اختيارية: `department`، `stage` (`owner`/`supervisor`)، `due` (`late`/`within`) مع `days`. يرد `total` و`prompt` وأول 40 صفًا |
+| `GET /closure-queue.pdf` | القائمة كاملة بنفس الفلاتر |
 | `POST /licenses/lookup` `{"licenseNumber"}` | حالة رخصة من قاعدة راصد |
 | `POST /reports/lookup` `{"reportNumber"}` | حالة بلاغ تعدٍّ أو حادث من قاعدة راصد |
 | `POST /fetch/:feature/start` | بدء الجلب من المركز |
@@ -52,6 +54,7 @@
 | `GET /files/:code` | | الصورة أو ملف PDF نفسه (بعد `review`) |
 | `POST /unlock` | `{"pin"}` | يفتح القبول والإعادة 8 ساعات |
 | `POST /lock` | | يقفلها فورًا |
+| `POST /decision/prepare-batch` | `{"licenseNumbers","decision","reason"}` حتى 100 | قرار واحد لعدة رخص بنفس التأكيد والرمز. تُنفذ واحدة واحدة، وتُقرأ كل رخصة من المركز قبلها، ويتوقف الباقي إذا لم تُعرف نتيجة إحداها |
 | `POST /decision/prepare` | `{"licenseNumber","decision":"accept\|return","reason","note","imageCodes"}` | `decisionId` و`prompt` فيه ملخص القرار |
 | `POST /decision/confirm` | `{"decisionId"}` (ومعه `pin` إذا كانت مقفلة) | `executing` |
 | `GET /decision/:id` | | `done` أو `failed` أو `unknown`؛ استعلم كل 3 ثوانٍ |
@@ -90,6 +93,9 @@
 ## إحالة الرخص تحت الإجراء
 | المسار | العمل |
 |---|---|
+| `POST /numbers/file` | `{base64}` لملف xlsx أو CSV. يرد أرقام الرخص من عمود «رقم الرخصة». لا يُحفظ الملف |
+| `POST /referral/lookup` | `{licenseNumbers}` حتى 2000. ميزة 1 للكل ثم ميزة 4 لما لم يوجد. التبعية: المحفوظ في راصد أولًا، ثم حدود الإدارات إن كانت محفوظة، وإلا «غير معروفة» ليحددها المالك. إحداثيات الملف لا تُستعمل. النتيجة من `GET /referral` بنفس الشكل مع `closable` |
+| `GET /referral/result.pdf`، `GET /referral/result.xlsx` | نتيجة البحث قبل أي حفظ أو إحالة، كل إدارة في صفحاتها |
 | `POST /referral/start` | يحمّل حدود الإدارات المحفوظة في راصد، ثم يبدأ جلب «تحت المعالجة» (ميزة 3). يرفض إذا كانت الحدود ناقصة |
 | `GET /referral` | `fetching` أو `ready` مع الأعداد و`unresolved` (رقم، مقاول، وصف العمل، شارع) و`version` |
 | `POST /referral/classify` | `{items:[{licenseNumber,answer}],rest?}`؛ `answer` إما `{dependency:"غير تابع"}` أو `{dependency:"تابع",department}`. يقبل غير المفسرة فقط |

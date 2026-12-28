@@ -4,6 +4,8 @@ import { z } from 'zod';
 import { ask, centerIsConnected, claim } from '../collector/bridge.js';
 import { config } from '../config.js';
 import { decisionAccess, shagmoomClosureRoutes } from './shagmoom-closure.js';
+import { shagmoomFileRoutes } from './shagmoom-files.js';
+import { shagmoomQueueRoutes } from './shagmoom-queue.js';
 import { shagmoomReferralRoutes } from './shagmoom-referral.js';
 import { audit, describeSaved, digits, fail, parse, rasidRead, savedLicense, selfCheck } from './shagmoom-common.js';
 
@@ -119,6 +121,8 @@ export async function shagmoomRoutes(app: FastifyInstance) {
 
   await shagmoomClosureRoutes(app, requireCenter);
   shagmoomReferralRoutes(app, requireCenter, useCenter);
+  shagmoomQueueRoutes(app);
+  shagmoomFileRoutes(app);
 
   app.get('/login', async () => {
     const now = await centerStatus();

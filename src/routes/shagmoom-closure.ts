@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { ask } from '../collector/bridge.js';
 import { config } from '../config.js';
-import { audit, canSaveToRasid, describeSaved, digits, fail, parse, rasid, savedLicense, store } from './shagmoom-common.js';
+import { audit, canSaveToRasid, describeSaved, digits, fail, lookup, parse, rasid, savedLicense, store } from './shagmoom-common.js';
 
 // Review a closure request, decide on it (the owner's PIN opens decisions for 8 hours, then each one needs a yes), and keep every decision as a lesson.
 // The Collector's own executor does the work in the Center: it re-reads the request before deciding,
@@ -23,11 +23,7 @@ const sameNo = (a: unknown, b: string) => digits(String(a ?? '')).replace(/^0+/,
 
 /** Live status and files, read from the Center now. Never from Rasid's saved copy. */
 async function readLive(licenseNumber: string) {
-  const row: any = await ask('start', { licenseNumbers: [licenseNumber] }, m => {
-    if (m.type === 'ack' && m.response && !m.response.ok) throw fail('تعذر البحث عن الرخصة في المركز. حاول بعد قليل.', 409);
-    if (m.event?.type === 'target-lookup-error') throw fail('تعذر البحث عن الرخصة في المركز. حاول بعد قليل.', 409);
-    if (m.event?.type === 'target-lookup-done') return (m.event.rows || []).find((x: any) => sameNo(x?.licenseNumber, licenseNumber)) ?? null;
-  }, 90000, 'F1CHK-');
+  const row = (await lookup([licenseNumber])).find(x => sameNo(x?.licenseNumber, licenseNumber));
   if (!row?.found) throw fail(row?.verifiedMissing ? `لا يوجد طلب إغلاق للرخصة ${licenseNumber} في المركز.` : `لم أجد طلب إغلاق للرخصة ${licenseNumber} في المركز. تأكد من الرقم أو أعد المحاولة.`, 404);
   const flowId = String(row.closureOrderNumber || row.details?.['رقم أمر الإغلاق'] || '').replace(/\D/g, '');
   if (!flowId) throw fail(`الرخصة ${licenseNumber} ليس لها طلب إغلاق حاليًا.`, 404);
@@ -60,7 +56,7 @@ function photos(view: Live, wanted: string[], finding = '') {
   });
 }
 
-type Pending = { id: string; licenseNumber: string; flowId: string; decision: Decision; reason: string; note: string; imageCodes: string[]; opinion?: Opinion; images: ReturnType<typeof photos>; status: string; at: number; state: 'awaiting_confirm' | 'executing' | 'done' | 'failed' | 'unknown' | 'cancelled'; prompt: string; warning?: string };
+type Pending = { id: string; licenseNumber: string; flowId: string; decision: Decision; reason: string; note: string; imageCodes: string[]; opinion?: Opinion; images: ReturnType<typeof photos>; status: string; at: number; state: 'awaiting_confirm' | 'executing' | 'done' | 'failed' | 'unknown' | 'cancelled'; prompt: string; warning?: string; batch?: string[] };
 const decisions = new Map<string, Pending>();
 // Kept in memory only, so a restart locks again. Fixed length: using it does not extend it.
 let unlockedUntil = 0;
@@ -121,9 +117,36 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     } catch {
       d.state = 'unknown'; d.prompt = `انقطع الاتصال أثناء التنفيذ ولم أتأكد من النتيجة. راجع الرخصة ${d.licenseNumber} قبل أي محاولة ثانية.`;
     } finally {
-      busy = false;
       await audit(`closure.${d.state}`, `${d.licenseNumber}:${d.decision}`).catch(() => {});
     }
+  }
+
+  /** The same decision on several licences, one after another. Each one is read from the Center again first. */
+  async function executeBatch(all: Pending) {
+    const done: string[] = [], other: string[] = [], warnings: string[] = [], numbers = all.batch!;
+    let stopped = '';
+    for (const [i, licenseNumber] of numbers.entries()) {
+      all.prompt = `نفذت ${done.length} من ${numbers.length}…`;
+      try {
+        await requireCenter();
+        const v = await readLive(licenseNumber);
+        if (!SUPERVISOR.test(v.status)) { other.push(`${licenseNumber}: حالتها «${v.status || 'غير محددة'}»، فلم أنفذ عليها شيئًا`); continue; }
+        const told = reviews.get(keyOf(licenseNumber)), seen = told?.view.flowId === v.flowId ? told : undefined;
+        const d: Pending = { ...all, id: randomUUID(), batch: undefined, licenseNumber, flowId: v.flowId, status: v.status, imageCodes: seen?.imageCodes ?? [], opinion: seen?.opinion, state: 'executing' };
+        await execute(d);
+        if (d.state === 'done' && !/قرار في المركز من قبل/.test(d.prompt)) done.push(licenseNumber); else other.push(d.prompt);
+        if (d.warning) warnings.push(`${licenseNumber}: ${d.warning}`);
+        // An unknown result means the connection cannot be trusted: going on could repeat it for the rest.
+        if (d.state === 'unknown') { stopped = numbers.slice(i + 1).join('، '); break; }
+      } catch (e: any) {
+        if (e?.statusCode === 404) { other.push(`${licenseNumber}: ${e.message}`); continue; }
+        other.push(`${licenseNumber}: لم أصل للمركز، فلم أنفذ عليها شيئًا`); stopped = numbers.slice(i + 1).join('، '); break;
+      }
+    }
+    all.state = done.length || !stopped ? 'done' : 'failed';
+    all.prompt = [`${all.decision === 'accept' ? 'تم قبول وإغلاق' : 'تمت إعادة'} (${done.length}) من (${numbers.length}) رخصة.`, done.length ? done.join('، ') : '', ...other.map(x => '• ' + x), stopped ? `توقفت احتياطًا، ولم أبدأ في: ${stopped}` : ''].filter(Boolean).join('\n');
+    if (warnings.length) all.warning = warnings.slice(0, 10).join('\n');
+    await audit('closure.batch', `${all.decision} ${done.length}/${numbers.length}`);
   }
 
   app.post('/review', async request => {
@@ -195,6 +218,20 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     return { ...show(d), pinRequired: !unlocked(), expiresInMs: PENDING_MS };
   });
 
+  app.post('/decision/prepare-batch', async request => {
+    const b = parse(z.object({ licenseNumbers: z.array(licenseNo).min(1).max(100), decision: z.enum(['accept', 'return']), reason: z.string().trim().max(500).default('') }).strict(), request.body);
+    if (!config.SHAGMOOM_DECISION_PIN) throw fail('القبول والإعادة مقفلة. يلزم أن يضع المالك SHAGMOOM_DECISION_PIN في إعدادات الخادم.', 403);
+    if (b.decision === 'return' && b.reason.length < 3) return { ok: true, state: 'input_required', fields: ['reason'], prompt: 'وش سبب الإعادة؟ سيظهر للمقاول في كل هذه الرخص.' };
+    await requireCenter(); const numbers = [...new Map(b.licenseNumbers.map(n => [keyOf(n), n])).values()], unseen = numbers.filter(n => !reviews.has(keyOf(n)));
+    await audit('closure.prepare', `${numbers.length} licences:${b.decision}`);
+    for (const [id, d] of decisions) if (d.state === 'awaiting_confirm') decisions.delete(id);
+    const savable = await canSaveToRasid();
+    const d: Pending = { id: randomUUID(), licenseNumber: '', batch: numbers, decision: b.decision, reason: b.reason, note: '', flowId: '', imageCodes: [], images: [], status: '', at: Date.now(), state: 'awaiting_confirm', prompt: [`${b.decision === 'accept' ? 'قبول وإغلاق' : 'إعادة للمقاول'}: (${numbers.length}) رخصة`, numbers.join('، '), b.decision === 'return' ? `السبب: ${b.reason}` : '',
+      unseen.length && b.decision === 'accept' ? `تنبيه: لم نراجع صور (${unseen.length}) منها.` : '', savable ? '' : 'تنبيه: القرار ينفذ في المركز فقط، وحالته في راصد لن تتحدث تلقائيًا.', `${unlocked() ? 'أنفذ؟ (نعم / لا)' : 'للتنفيذ أرسل رمزك السري. يبقى مفتوحًا 8 ساعات.'} لا يمكن التراجع بعد التنفيذ.`].filter(Boolean).join('\n') };
+    decisions.set(d.id, d);
+    return { ...show(d), pinRequired: !unlocked(), expiresInMs: PENDING_MS };
+  });
+
   app.post('/decision/confirm', async request => {
     const b = parse(z.object({ decisionId: z.string().uuid(), pin: z.string().max(40).transform(digits).optional() }).strict(), request.body);
     if (!config.SHAGMOOM_DECISION_PIN) throw fail('القبول والإعادة مقفلة.', 403);
@@ -205,10 +242,10 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     if (b.pin !== undefined) checkPin(b.pin);
     else if (!unlocked()) return { ...show(d), ok: false, pinRequired: true, prompt: 'أرسل رمزك السري. يبقى مفتوحًا 8 ساعات.' };
     if (busy) throw fail('قرار سابق ما زال ينفذ. انتظر لحظات ثم أعد التأكيد.', 409);
-    busy = true; d.state = 'executing'; d.prompt = `جارٍ التنفيذ على الرخصة ${d.licenseNumber}…`; // set before any await, so two confirms cannot both run
-    try { await requireCenter(); await audit('closure.confirm', `${d.licenseNumber}:${d.decision}`); }
+    busy = true; d.state = 'executing'; d.prompt = d.batch ? `جارٍ التنفيذ على ${d.batch.length} رخصة، واحدة واحدة…` : `جارٍ التنفيذ على الرخصة ${d.licenseNumber}…`; // set before any await, so two confirms cannot both run
+    try { await requireCenter(); await audit('closure.confirm', `${d.batch ? d.batch.length + ' licences' : d.licenseNumber}:${d.decision}`); }
     catch (e) { busy = false; d.state = 'awaiting_confirm'; throw e; }
-    void execute(d);
+    void (d.batch ? executeBatch(d) : execute(d)).catch(() => { if (d.state === 'executing') { d.state = 'unknown'; d.prompt = 'توقف التنفيذ قبل أن يكتمل. راجع الرخص في المركز قبل أي إعادة.'; } }).finally(() => { busy = false; });
     return show(d);
   });
 
