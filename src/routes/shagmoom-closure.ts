@@ -24,6 +24,7 @@ const lessonsTable = once(`CREATE SCHEMA IF NOT EXISTS shagmoom; CREATE TABLE IF
   agent_recommendation text, agent_finding text, agent_confidence real, created_at timestamptz NOT NULL DEFAULT now());
   CREATE UNIQUE INDEX IF NOT EXISTS agent_lessons_history_uq ON shagmoom.agent_lessons(flow_id) WHERE source='history'`);
 
+const needLessons = () => lessonsTable().catch(() => { throw fail('سجل التعلم غير مفعّل بعد: حساب قاعدة البيانات لا يسمح بإنشاء جداوله.', 409); });
 const licenseNo = z.string().max(30).transform(digits).pipe(z.string().regex(/^\d{3,15}$/));
 const codes = z.array(z.string().regex(/^[0-9A-Za-z]{5,24}$/)).max(20).default([]);
 const sameNo = (a: unknown, b: string) => digits(String(a ?? '')).replace(/^0+/, '') === b.replace(/^0+/, '');
@@ -166,7 +167,7 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
   app.get('/files/:code', async (request, reply) => {
     const { code } = parse(z.object({ code: z.string().regex(/^[0-9A-Za-z]{5,24}$/) }), request.params);
     if (!known.has(code)) {
-      await lessonsTable();
+      await needLessons();
       const { rowCount } = await pool.query(`SELECT 1 FROM shagmoom.agent_lessons WHERE $1=ANY(image_codes) LIMIT 1`, [code]);
       if (!rowCount) throw fail('راجع الرخصة أولًا ثم اطلب مرفقاتها.', 404);
     }
@@ -237,20 +238,20 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
 
   app.post('/lessons', async request => {
     const b = parse(z.object({ licenseNumber: licenseNo, note: z.string().trim().min(3).max(1000), decision: z.enum(['accept', 'return']).optional(), imageCodes: codes }).strict(), request.body);
-    await audit('lesson.add', b.licenseNumber);
+    await needLessons(); await audit('lesson.add', b.licenseNumber);
     return { ok: true, id: await saveLesson({ source: 'note', ...b }) };
   });
 
   app.get('/lessons', async request => {
     const q = parse(z.object({ decision: z.enum(['accept', 'return']).optional(), source: z.enum(['decision', 'note', 'history']).optional(), search: z.string().max(100).optional(), limit: z.coerce.number().int().min(1).max(200).default(50), offset: z.coerce.number().int().min(0).default(0) }), request.query);
-    await lessonsTable();
+    if (!await lessonsTable().then(() => true, () => false)) return { ok: true, available: false, lessons: [] };
     const { rows } = await pool.query(`SELECT id,source,license_number,flow_id,decision,reason,note,image_codes,agent_recommendation,agent_finding,agent_confidence,created_at FROM shagmoom.agent_lessons WHERE ($1::text IS NULL OR decision=$1) AND ($2::text IS NULL OR source=$2) AND ($3::text IS NULL OR position($3 in concat_ws(' ',reason,note,agent_finding))>0) ORDER BY created_at DESC,id LIMIT $4 OFFSET $5`, [q.decision ?? null, q.source ?? null, q.search || null, q.limit, q.offset]);
     return { ok: true, lessons: rows };
   });
 
   // How often the agent's recommendation matched the owner's decision: all time, and the latest 100.
   app.get('/lessons/accuracy', async () => {
-    await lessonsTable();
+    await needLessons();
     const judged = `SELECT decision,agent_recommendation AS rec FROM shagmoom.agent_lessons WHERE source='decision' AND agent_recommendation IS NOT NULL ORDER BY created_at DESC`;
     const score = `count(*)::int AS judged, count(*) FILTER (WHERE rec=decision)::int AS agreed, count(*) FILTER (WHERE rec='accept' AND decision='return')::int AS missed_defects`;
     const [all, last, reasons] = await Promise.all([pool.query(`SELECT ${score} FROM (${judged}) t`), pool.query(`SELECT ${score} FROM (${judged} LIMIT 100) t`),
@@ -267,7 +268,7 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     const pageSize = 48, list = await ask('collector.job.historyIndex', { page, pageSize }, undefined, 60000);
     if (!list?.ok) throw fail('تعذر قراءة سجل الطلبات من المركز.', 409);
     const returned = (list.rows || []).filter((r: any) => /معاد|مرفوض/.test(r.stText) && /مشرف|شراف/.test(r.stText));
-    await lessonsTable();
+    await needLessons();
     const seen = new Set((await pool.query(`SELECT flow_id FROM shagmoom.agent_lessons WHERE flow_id=ANY($1) AND source<>'note'`, [returned.map((r: any) => String(r.id))])).rows.map(r => r.flow_id));
     const fresh = returned.filter((r: any) => !seen.has(String(r.id)));
     let added = 0, unread = 0;
@@ -285,7 +286,7 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
 
   app.get('/lessons/:id/files', async request => {
     const { id } = parse(z.object({ id: z.string().uuid() }), request.params);
-    await lessonsTable();
+    await needLessons();
     const { rows } = await pool.query(`SELECT flow_id FROM shagmoom.agent_lessons WHERE id=$1`, [id]);
     if (!rows[0]?.flow_id) throw fail('هذه الملاحظة غير مرتبطة بطلب إغلاق.', 404);
     await requireCenter();

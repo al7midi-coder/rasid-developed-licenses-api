@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { ask, centerIsConnected, claim } from '../collector/bridge.js';
 import { config } from '../config.js';
 import { decisionAccess, shagmoomClosureRoutes } from './shagmoom-closure.js';
-import { audit, describeSaved, digits, fail, parse, rasidRead, savedLicense } from './shagmoom-common.js';
+import { audit, describeSaved, digits, fail, parse, rasidRead, savedLicense, selfCheck } from './shagmoom-common.js';
 
 // Gateway for Shagmoom, the MADAR agent. A fixed list of named operations: it cannot forward an
 // arbitrary message to the Collector. Accept/return lives in shagmoom-closure.ts behind the owner's PIN.
@@ -102,6 +102,7 @@ async function jobStatus(feature: Feature) {
 }
 
 export async function shagmoomRoutes(app: FastifyInstance) {
+  if (config.SHAGMOOM_API_KEY) app.addHook('onReady', async () => { void selfCheck(); });
   app.setErrorHandler((error: any, request, reply) => {
     const known = Number(error?.statusCode) >= 400 && Number(error?.statusCode) < 500;
     if (!known) request.log.error(error);

@@ -18,10 +18,16 @@ export function once(sql: string) {
   return () => (ready ??= pool.query(sql).catch(e => { ready = null; throw e; }));
 }
 const auditTable = once(`CREATE SCHEMA IF NOT EXISTS shagmoom; CREATE TABLE IF NOT EXISTS shagmoom.agent_audit (id bigserial PRIMARY KEY, actor text NOT NULL, operation text NOT NULL, target text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now())`);
-/** Written before the operation runs: what cannot be recorded is not done. */
+/**
+ * Written before the operation runs. The server log always gets the line; the table too when this
+ * component's database account may create it. Decisions are also in Rasid's own closure history.
+ */
 export async function audit(operation: string, target = '') {
-  await auditTable();
-  await pool.query('INSERT INTO shagmoom.agent_audit(actor,operation,target) VALUES($1,$2,$3)', ['shagmoom', operation, target]);
+  console.log(JSON.stringify({ audit: 'shagmoom', operation, target, at: new Date().toISOString() }));
+  try {
+    await auditTable();
+    await pool.query('INSERT INTO shagmoom.agent_audit(actor,operation,target) VALUES($1,$2,$3)', ['shagmoom', operation, target]);
+  } catch { /* already in the log */ }
 }
 
 /** Calls Rasid's main API. Returns the status with the parsed body; never throws on an HTTP error. */
@@ -60,4 +66,11 @@ export function describeSaved(row: any) {
   const lines = [['حالة طلب الإغلاق', row.closure_request_status], ['حالة الرخصة', row.internal_status], ['المقاول', row.contractor], ['الإدارة', row.department], ['مرات الإعادة', row.return_count]];
   const date = new Date(row.updated_at);
   return `آخر تحديث في راصد${Number.isNaN(date.getTime()) ? '' : ` (${when.format(date)})`}:\n` + lines.filter(([, v]) => v !== null && v !== undefined && v !== '').map(([k, v]) => `• ${k}: ${v}`).join('\n');
+}
+
+/** Logs, once at start, what the gateway can actually reach. Booleans and counts only. */
+export async function selfCheck() {
+  const ok = (p: Promise<unknown>) => p.then(() => true, () => false);
+  const [read, write, tables] = await Promise.all([ok(rasidRead('/developed-licenses/summary')), canSaveToRasid(), ok(auditTable())]);
+  console.log(JSON.stringify({ selfCheck: 'shagmoom', rasidRead: read, rasidWrite: write, ownTables: tables, key: Boolean(config.SHAGMOOM_API_KEY), owner: Boolean(config.SHAGMOOM_OWNER_EMAIL), pin: Boolean(config.SHAGMOOM_DECISION_PIN), proxy: Boolean(config.CENTER_PROXY_SERVER) }));
 }
