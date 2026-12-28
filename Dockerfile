@@ -8,7 +8,7 @@ RUN npm run build
 FROM node:22-alpine
 WORKDIR /app
 ENV NODE_ENV=production
-RUN apk add --no-cache chromium nss freetype harfbuzz ttf-freefont
+RUN apk add --no-cache chromium nss freetype harfbuzz ttf-freefont font-noto-arabic
 ENV CHROMIUM_PATH=/usr/bin/chromium
 COPY package*.json ./
 RUN npm install --omit=dev

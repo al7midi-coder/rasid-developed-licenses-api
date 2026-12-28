@@ -1,0 +1,222 @@
+import { createHash } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { ask } from '../collector/bridge.js';
+import { config } from '../config.js';
+import { htmlToPdf } from '../services/coordination-pdf.js';
+import { audit, fail, parse, rasid } from './shagmoom-common.js';
+
+// Licences under processing: fetch (feature 3), classify by department, let the owner sort the ones without
+// coordinates, then save and refer. The same rules as referFlow in the site's rasid-fetch-center.js.
+// Nothing is written to Rasid before /referral/run, and that call must name the exact summary the owner saw.
+export const DEPARTMENTS = ['المحاور الرئيسية', 'محاور النقل العام', 'الجسور والأنفاق'] as const;
+type Department = typeof DEPARTMENTS[number];
+type Row = { number: string; dependency: 'تابع' | 'غير تابع' | null; department: string; lat?: number; lng?: number; info: Record<string, any>; manual: boolean };
+type Gathered = { jobId: string; rows: Row[] };
+
+const LAYERS = { transport: 'transit', main: 'main', bridge: 'bridges' } as const;
+const norm = (v: unknown) => String(v ?? '').replace(/[ً-ْـ]/g, '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/\s+/g, ' ').trim();
+const UNDER_PROCESSING = /تحت معالجه الجهه (المشرفه|الاشرافيه|المالكه)/;
+const FINISHED = ['completed', 'partial'];
+const text = (v: unknown) => { const t = v == null || typeof v === 'object' ? '' : String(v).trim(); return ['undefined', 'null', 'NaN', '-', '—'].includes(t) ? '' : t; };
+const pick = (r: Row, ...keys: string[]) => { for (const k of keys) { const t = text(r.info._summary?.[k]) || text(r.info[k]); if (t) return t; } return ''; };
+const isDepartment = (d: string): d is Department => (DEPARTMENTS as readonly string[]).includes(d);
+const eligible = (r: Row) => r.dependency === 'تابع' && isDepartment(r.department) && UNDER_PROCESSING.test(norm(pick(r, 'حالة طلب الإغلاق')));
+
+let jobId = '';
+let cache: Gathered | null = null;
+let incomplete = false;
+let manual = new Map<string, { dependency: 'تابع' | 'غير تابع'; department?: Department }>();
+type Run = { state: 'running' | 'done' | 'failed' | 'unknown'; step: string; prompt: string; counts?: Record<string, number>; rows?: Row[]; at: number };
+let run: Run | null = null;
+
+/** The server's browser starts empty, so it gets the owner's own department boundaries before every fetch. */
+async function loadScopes() {
+  const saved = await rasid('/developed-licenses/governance/collector-scopes');
+  if (saved.status !== 200) throw fail('تعذرت قراءة حدود الإدارات من راصد الآن. حاول بعد قليل.', 409);
+  const { layers = {}, scopes = {}, distanceMeters, adminFileName, stamp } = saved.data;
+  const missing = Object.keys(LAYERS).filter(k => !scopes[k] || (scopes[k].enabled && !layers[LAYERS[k as keyof typeof LAYERS]]?.length));
+  if (!stamp || missing.length) throw fail('حدود الإدارات (KMZ) غير مكتملة في راصد، والتحليل بدونها يعطي تبعية خاطئة. افتح راصد مرة واحدة من جهازك اللي فيه إعدادات الجامع، ثم أعد الطلب.', 409);
+  const line = (l: any) => l.points.map((p: any) => [p.longitude, p.latitude]);
+  const features = (lines: any[]) => ({ type: 'FeatureCollection', features: lines.map(l => {
+    const c = line(l), closed = c.length > 3 && c[0][0] === c.at(-1)[0] && c[0][1] === c.at(-1)[1];
+    return { type: 'Feature', properties: { name: l.name }, geometry: closed ? { type: 'Polygon', coordinates: [c] } : { type: 'LineString', coordinates: c } };
+  }) });
+  const current = await ask('collector-admin-config-get', {}, 'collector-admin-config-response', 40000);
+  if (!current?.ok) throw fail('تعذر تجهيز إعدادات التحليل في الخادم. حاول بعد قليل.', 409);
+  const next = current.config, admin = layers.administration?.length;
+  Object.assign(next.dependentScopes.admin, { enabled: true, thresholdM: distanceMeters, fileName: admin ? adminFileName || 'نطاق الإدارة' : '', geojson: admin ? features(layers.administration) : null });
+  for (const [k, layer] of Object.entries(LAYERS)) Object.assign(next.dependentScopes[k], { enabled: scopes[k].enabled, thresholdM: scopes[k].thresholdM, fileName: scopes[k].fileName || k, geojson: scopes[k].enabled ? features(layers[layer]) : null });
+  const done = await ask('collector-admin-config-save', { config: next }, 'collector-admin-config-save-response', 90000);
+  if (!done?.ok) throw fail('تعذر تحميل حدود الإدارات في الخادم. حاول بعد قليل.', 409);
+}
+
+async function gather(): Promise<Gathered> {
+  if (cache?.jobId === jobId) return cache;
+  let r = await ask('collector.job.results', { jobId, sample: 50000 }, undefined, 120000);
+  if (!r?.ok && /NO_CLASSIFICATION/.test(String(r?.error))) {
+    await ask('collector.job.classify', { jobId, mode: 'auto' }, undefined, 300000);
+    r = await ask('collector.job.results', { jobId, sample: 50000 }, undefined, 120000);
+  }
+  if (!r?.ok) throw fail('لا توجد نتائج تحليل لهذا الجلب. ابدأ الجلب من جديد.', 409);
+  const found = [...(r.samples?.dependent ?? []), ...(r.samples?.nonDependent ?? []), ...(r.unclassified ?? []), ...(r.errored ?? [])];
+  const o = await ask('collector.job.info', { jobId, numbers: [...new Set(found.map((x: any) => String(x.licenseNumber)))], full: true }, undefined, 180000);
+  if (!o?.ok) throw fail('تعذرت قراءة تفاصيل الرخص المجلوبة. حاول بعد قليل.', 409);
+  const rows = new Map<string, Row>();
+  for (const x of found) {
+    const number = String(x.licenseNumber ?? '').trim().replace(/\.0$/, ''), info = o.info?.[String(x.licenseNumber)];
+    // A licence whose newest request is no longer under processing has no record here, so it is not part of this work.
+    if (!number || !info) continue;
+    const row: Row = { number, dependency: ['تابع', 'غير تابع'].includes(x.dependency) ? x.dependency : null, department: String(x.department ?? '').replace(/\.(kmz|kml)$/i, '').trim(), info, manual: false,
+      ...(Number.isFinite(x.lat) && Number.isFinite(x.lng) ? { lat: x.lat, lng: x.lng } : {}) };
+    const had = rows.get(number);
+    if (!had || (row.dependency === 'تابع' && had.dependency !== 'تابع') || (!had.dependency && row.dependency)) rows.set(number, row);
+  }
+  return cache = { jobId, rows: [...rows.values()].sort((a, b) => a.number.localeCompare(b.number)) };
+}
+/** The gathered rows with the owner's own answers on top. */
+async function sorted(): Promise<Row[]> {
+  return (await gather()).rows.map(r => { const m = manual.get(r.number); return m ? { ...r, dependency: m.dependency, department: m.department ?? '', manual: true } : r; });
+}
+const byDepartment = (rows: Row[]) => Object.fromEntries(DEPARTMENTS.map(d => [d, rows.filter(r => r.department === d).length]));
+const describe = (r: Row) => ({ licenseNumber: r.number, contractor: pick(r, 'اسم المقاول'), work: pick(r, 'وصف العمل', 'اسم المشروع'), street: pick(r, 'اسم الشارع') });
+
+async function summary() {
+  const rows = await sorted(), refer = rows.filter(eligible), open = rows.filter(r => !r.dependency);
+  const counts = byDepartment(refer), dependent = rows.filter(r => r.dependency === 'تابع'), outside = dependent.filter(r => !eligible(r));
+  const version = createHash('sha256').update(jobId + refer.map(r => `${r.number}:${r.department}`).join() + '|' + open.map(r => r.number).join() + '|' + [...manual].map(([n, m]) => n + m.dependency).sort().join()).digest('hex').slice(0, 16);
+  const lines = [`المجلوب: ${rows.length} رخصة`, `ستُحال: ${refer.length}`, ...DEPARTMENTS.map(d => `• ${d}: ${counts[d]}`), `غير تابعة: ${rows.filter(r => r.dependency === 'غير تابع').length}`];
+  if (incomplete) lines.unshift('تنبيه: الجلب ناقص، فبعض الرخص لم تصل من المركز.');
+  if (outside.length) lines.push(`تابعة ولن تُحال (بلا إدارة فرعية أو حالتها تغيرت): ${outside.length}`);
+  if (open.length) lines.push(`غير مفسرة وتحتاج تحديدك: ${open.length}`);
+  return { ok: true, state: 'ready', version, total: rows.length, toRefer: refer.length, departments: counts, unresolved: open.map(describe), prompt: lines.join('\n') };
+}
+
+/** The save payload of one licence. Rasid reads «تحت الإجراء» as already referred, so only a licence that really was keeps it. */
+const toRasidRow = (r: Row, referred: Set<string>) => {
+  const cut = (t: string) => t.slice(0, 300) || undefined, deadline = new Date(pick(r, 'انتهاء فترة المعالجة'));
+  return { licenseNumber: r.number, dependency: r.dependency, department: r.dependency === 'تابع' && isDepartment(r.department) ? r.department : undefined,
+    internalStatus: referred.has(r.number) ? 'تحت الإجراء' : 'غير محال', closureRequestStatus: pick(r, 'حالة طلب الإغلاق').slice(0, 120) || undefined, contractor: cut(pick(r, 'اسم المقاول')), ownerEntity: cut(pick(r, 'اسم الجهة المالكة', 'الجهة المالكة')), consultant: cut(pick(r, 'اسم الاستشاري')), roadName: cut(pick(r, 'اسم الشارع')),
+    latitude: r.lat, longitude: r.lng, processingDeadline: Number.isNaN(deadline.getTime()) ? undefined : deadline.toISOString(), rawData: r.info._summary ?? {} };
+};
+
+async function execute(rows: Row[], state: Run) {
+  const bad = (step: string, r: { status: number; data: any }) => fail(`${step} (${r.status || 'انقطع الاتصال'}). ${String(r.data?.message ?? r.data?.error ?? '').slice(0, 200)}`.trim(), 409);
+  // The owner's answers first: Rasid then keeps them over any later automatic analysis.
+  state.step = 'حفظ تحديدك';
+  for (const [number, m] of manual) {
+    const r = await rasid(`/developed-licenses/classification/by-license/${encodeURIComponent(number)}`, { dependency: m.dependency, department: m.department, actor: 'shagmoom', source: 'shagmoom' }, { method: 'PATCH' });
+    if (r.status !== 200) throw bad('تعذر حفظ تحديدك', r);
+  }
+  state.step = 'حفظ الرخص في راصد';
+  const known = await rasid('/developed-licenses/exports/rows?scope=related&limit=120000', undefined, { timeoutMs: 120000 });
+  if (known.status !== 200) throw bad('تعذرت قراءة الرخص المحفوظة في راصد', known);
+  const referred = new Set<string>((known.data.rows as any[]).filter(x => /^تحت الاجراء$/.test(norm(x.internal_status ?? x.status))).map(x => String(x.license_number)));
+  const refer = rows.filter(eligible), payload = rows.filter(r => r.dependency && (r.dependency === 'غير تابع' || isDepartment(r.department))).map(r => toRasidRow(r, referred));
+  for (let i = 0; i < payload.length; i += 500) {
+    const r = await rasid('/developed-licenses/upload', { rows: payload.slice(i, i + 500) }, { timeoutMs: 120000 });
+    if (r.status !== 200) throw bad('تعذر حفظ الرخص في راصد', r);
+  }
+  state.step = 'الإحالة';
+  let numbers = refer.map(r => r.number), skipped: string[] = [], answer: any = null;
+  while (numbers.length && !answer) {
+    const r = await rasid('/developed-licenses/referrals', { licenseNumbers: numbers, actor: 'shagmoom', actorEmail: config.SHAGMOOM_OWNER_EMAIL }, { timeoutMs: 120000 });
+    if (r.status === 200) { answer = r.data; break; }
+    // Rasid refuses the whole batch when a licence is stored as not dependent there (an earlier manual decision). Leave those out.
+    const refused = new Set([...(r.data?.missingNumbers ?? []), ...(r.data?.ineligibleNumbers ?? [])].map(String));
+    if (r.status === 0 || r.status >= 500) { state.state = 'unknown'; throw fail('انقطع الاتصال أثناء الإحالة ولم أعرف النتيجة. راجع صفحة إغلاق التراخيص في راصد قبل أي إعادة.', 409); }
+    if (r.status !== 409 || !refused.size) throw bad('تعذرت الإحالة', r);
+    skipped = [...skipped, ...refused]; numbers = numbers.filter(n => !refused.has(n));
+  }
+  const sent = new Set(numbers), done = refer.filter(r => sent.has(r.number)), counts = byDepartment(done);
+  const lines = [`تم تحديث التراخيص وإحالة عدد (${done.length}) رخصة، منها:`, ...DEPARTMENTS.map(d => `• (${counts[d]}) رخصة ل${d.startsWith('ال') ? 'ل' + d.slice(2) : d}`)];
+  if (answer?.alreadyReferred) lines.push(`منها (${answer.alreadyReferred}) كانت محالة من قبل.`);
+  if (answer) lines.push(answer.notificationQueued ? 'بدأ إرسال إشعار الإدارات بالبريد والمنصة.' : 'لم يُرسل إشعار.');
+  if (skipped.length) lines.push(`لم تُحل (${skipped.length}) لأنها محفوظة في راصد غير تابعة: ${skipped.slice(0, 20).join('، ')}`);
+  Object.assign(state, { state: 'done', step: '', prompt: lines.join('\n'), counts, rows: done });
+}
+
+const esc = (v: string) => v.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
+const today = () => new Intl.DateTimeFormat('ar-SA-u-ca-gregory-nu-latn', { timeZone: 'Asia/Riyadh', day: 'numeric', month: 'long', year: 'numeric' }).format(new Date());
+const COLUMNS: [string, number, (r: Row) => string][] = [['رقم الرخصة', 7, r => r.number], ['رقم طلب الإغلاق', 7, r => pick(r, 'رقم أمر الإغلاق', 'رقم الإغلاق')], ['اسم المقاول', 13, r => pick(r, 'اسم المقاول')], ['اسم المشروع', 13, r => pick(r, 'اسم المشروع')],
+  ['وصف العمل', 14, r => pick(r, 'وصف العمل')], ['اسم الاستشاري', 11, r => pick(r, 'اسم الاستشاري')], ['الجهة المالكة', 10, r => pick(r, 'اسم الجهة المشرفة / الجهة المالكة', 'اسم الجهة المالكة', 'اسم الجهة المشرفة')], ['الحي', 7, r => pick(r, 'الحي')], ['الشارع', 8, r => pick(r, 'اسم الشارع')], ['الإدارة', 7, r => r.department]];
+const LIST_COLUMNS: typeof COLUMNS = [['رقم الرخصة', 12, r => r.number], ['اسم المقاول', 28, r => pick(r, 'اسم المقاول')], ['وصف العمل', 34, r => pick(r, 'وصف العمل', 'اسم المشروع')], ['الشارع', 22, r => pick(r, 'اسم الشارع')]];
+function table(title: string, rows: Row[], columns: typeof COLUMNS) {
+  const body = rows.map((r, i) => `<tr><td>${i + 1}</td>${columns.map(([, , f]) => `<td>${esc(f(r).slice(0, 220)) || '—'}</td>`).join('')}</tr>`).join('');
+  return `<section><h1>${esc(title)}</h1><p>العدد: ${rows.length} — ${today()}</p>${rows.length ? `<table><colgroup><col style="width:3%">${columns.map(([, w]) => `<col style="width:${w}%">`).join('')}</colgroup><thead><tr><th>#</th>${columns.map(([n]) => `<th>${n}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table>` : '<p class="none">لا توجد رخص.</p>'}</section>`;
+}
+async function pdf(sections: string) {
+  const file = await htmlToPdf(`<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><style>body{font-family:'Noto Sans Arabic','Noto Naskh Arabic',Tahoma,FreeSerif,sans-serif;font-size:10px;color:#0f172a;margin:0}section+section{break-before:page}h1{font-size:16px;color:#004d35;margin:0 0 2px}p{margin:0 0 8px;color:#475569;font-size:10px}.none{font-size:12px;margin-top:20px}table{width:100%;border-collapse:collapse;table-layout:fixed}th{background:#005845;color:#fff;font-weight:600;padding:5px 3px}td{padding:4px 3px;vertical-align:top;overflow-wrap:anywhere}th,td{border:1px solid #cbd5e1;text-align:right}tr{break-inside:avoid}tbody tr:nth-child(even){background:#f4f8f6}</style>${sections}</html>`, true);
+  if (!file) throw fail('تعذر تجهيز ملف PDF الآن. الإحالة نفسها لا تتأثر.', 409);
+  return file;
+}
+
+const number = z.string().trim().min(3).max(40);
+const answer = z.union([z.object({ dependency: z.literal('غير تابع') }).strict(), z.object({ dependency: z.literal('تابع'), department: z.enum(DEPARTMENTS) }).strict()]);
+const needJob = () => { if (!jobId) throw fail('لا يوجد جلب للرخص تحت الإجراء. أرسل «اجلب الرخص تحت الإجراء».', 409); };
+const notRunning = () => { if (run?.state === 'running') throw fail('الإحالة تعمل الآن. انتظر نتيجتها.', 409); };
+
+export function shagmoomReferralRoutes(app: FastifyInstance, requireCenter: () => Promise<unknown>, useCenter: () => Promise<unknown>) {
+  app.post('/referral/start', async () => {
+    notRunning();
+    await requireCenter(); await loadScopes(); await audit('referral.fetch');
+    const r = await ask('collector.job.start', { feature: 3 }, undefined, 80000);
+    if (!r?.ok || !r.jobId) throw fail(String(r?.error || 'تعذر بدء الجلب.').slice(0, 200), 409);
+    jobId = String(r.jobId); cache = null; manual = new Map(); run = null;
+    return { ok: true, state: 'fetching', prompt: 'بدأ جلب الرخص تحت الإجراء وتحليل تبعيتها.' };
+  });
+
+  app.get('/referral', async () => {
+    needJob(); await useCenter();
+    const s = await ask('collector.job.status', { feature: 3, jobId }, undefined, 40000);
+    if (!s?.ok) { jobId = ''; throw fail('ضاع الجلب بسبب إعادة تشغيل الخادم. ابدأه من جديد.', 409); }
+    if (FINISHED.includes(s.status) && !s.classification?.pending) { incomplete = s.status === 'partial'; return summary(); }
+    if (['failed', 'stopped', 'stale'].includes(s.status)) { jobId = ''; return { ok: true, state: 'failed', prompt: 'توقف جلب الرخص تحت الإجراء. تأكد من اتصال المركز ثم أعد الطلب.' }; }
+    return { ok: true, state: 'fetching', processed: s.processed ?? null, target: s.target ?? null, prompt: 'الجلب يعمل.' };
+  });
+
+  app.post('/referral/classify', async request => {
+    const b = parse(z.object({ items: z.array(z.object({ licenseNumber: number, answer }).strict()).max(5000).default([]), rest: answer.optional() }).strict(), request.body);
+    needJob(); notRunning(); if (run?.state === 'done') throw fail('أُحيلت هذه الدفعة. ابدأ جلبًا جديدًا.', 409);
+    // Only licences the analysis could not explain: the others were decided by the owner's own boundaries.
+    const open = new Set((await gather()).rows.filter(r => !r.dependency).map(r => r.number)), unknown = b.items.filter(i => !open.has(i.licenseNumber)).map(i => i.licenseNumber);
+    if (unknown.length) throw fail(`هذه الأرقام ليست ضمن غير المفسرة: ${unknown.slice(0, 20).join('، ')}. لم أغيّر شيئًا.`, 409);
+    for (const i of b.items) manual.set(i.licenseNumber, i.answer);
+    if (b.rest) for (const n of open) if (!manual.has(n)) manual.set(n, b.rest);
+    await audit('referral.classify', String(manual.size));
+    return summary();
+  });
+
+  app.post('/referral/run', async request => {
+    const { version } = parse(z.object({ version: z.string().length(16) }).strict(), request.body);
+    needJob(); notRunning(); if (run?.state === 'done') throw fail('أُحيلت هذه الدفعة من قبل. ابدأ جلبًا جديدًا.', 409);
+    if (run?.state === 'unknown') throw fail(run.prompt, 409);
+    const now = await summary();
+    if (now.version !== version) throw fail('تغيّرت القائمة بعد آخر ملخص. راجع الملخص الجديد ثم اعتمد.', 409);
+    if (now.unresolved.length) throw fail(`باقي ${now.unresolved.length} رخصة غير مفسرة بلا تحديد.`, 409);
+    if (!now.toRefer) throw fail('لا توجد رخص تابعة تحت المعالجة لإحالتها.', 409);
+    await audit('referral.run', `${jobId} ${now.toRefer}`);
+    const state: Run = run = { state: 'running', step: 'بدء', prompt: `أحفظ وأحيل ${now.toRefer} رخصة…`, at: Date.now() };
+    void sorted().then(rows => execute(rows, state)).catch(e => {
+      if (state.state === 'running') state.state = 'failed';
+      state.prompt = Number(e?.statusCode) ? e.message : 'تعذر إكمال الإحالة. حاول بعد قليل.';
+      console.log(JSON.stringify({ audit: 'shagmoom', operation: 'referral.failed', target: state.step, status: e?.statusCode ?? null }));
+    }).then(() => audit('referral.' + state.state, state.rows ? String(state.rows.length) : ''));
+    return { ok: true, state: 'running', prompt: state.prompt };
+  });
+
+  app.get('/referral/run', async () => {
+    if (!run) throw fail('لا توجد إحالة.', 404);
+    return { ok: true, state: run.state, step: run.step, prompt: run.prompt, departments: run.counts ?? null, report: run.state === 'done' };
+  });
+
+  app.get('/referral/report.pdf', async (_request, reply) => {
+    if (run?.state !== 'done') throw fail('لا يوجد ملف إحالة.', 404);
+    return reply.type('application/pdf').send(await pdf(DEPARTMENTS.map(d => table(`الرخص المحالة — ${d}`, run!.rows!.filter(r => r.department === d), COLUMNS)).join('')));
+  });
+
+  app.get('/referral/unresolved.pdf', async (_request, reply) => {
+    needJob();
+    return reply.type('application/pdf').send(await pdf(table('رخص غير مفسرة تحتاج تحديد التبعية', (await sorted()).filter(r => !r.dependency), LIST_COLUMNS)));
+  });
+}
