@@ -24,10 +24,10 @@ export async function audit(operation: string, target = '') {
 }
 
 /** Calls Rasid's main API. Returns the status with the parsed body; never throws on an HTTP error. */
-export async function rasid(path: string, body?: unknown): Promise<{ status: number; data: any }> {
+export async function rasid(path: string, body?: unknown, { method = body === undefined ? 'GET' : 'POST', timeoutMs = 30000 } = {}): Promise<{ status: number; data: any }> {
   try {
     const r = await fetch(config.RASID_API_URL + path, {
-      method: body === undefined ? 'GET' : 'POST', redirect: 'error', signal: AbortSignal.timeout(30000),
+      method, redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
       headers: { authorization: `Bearer ${config.API_ADMIN_TOKEN ?? ''}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       body: body === undefined ? undefined : JSON.stringify(body)
     });

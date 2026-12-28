@@ -4,12 +4,13 @@ import { z } from 'zod';
 import { ask, centerIsConnected, claim } from '../collector/bridge.js';
 import { config } from '../config.js';
 import { decisionAccess, shagmoomClosureRoutes } from './shagmoom-closure.js';
+import { shagmoomReferralRoutes } from './shagmoom-referral.js';
 import { audit, describeSaved, digits, fail, parse, rasidRead, savedLicense, selfCheck } from './shagmoom-common.js';
 
 // Gateway for Shagmoom, the MADAR agent. A fixed list of named operations: it cannot forward an
 // arbitrary message to the Collector. Accept/return lives in shagmoom-closure.ts behind the owner's PIN.
-// There is deliberately no save route: the Collector's own save only fills its local store. Classifying by department and
-// writing to Rasid's database happen on the Rasid page, which picks up the finished job.
+// There is deliberately no save route for these fetches: the Collector's own save only fills its local store. Licences under
+// processing are classified, saved and referred in shagmoom-referral.ts; the other fetches are saved from the Rasid page.
 const ACTOR = 'shagmoom';
 
 type Job = { label: string; start: [string, Record<string, unknown>, string?]; status: [string, Record<string, unknown>]; stop?: [string, Record<string, unknown>] };
@@ -117,6 +118,7 @@ export async function shagmoomRoutes(app: FastifyInstance) {
   });
 
   await shagmoomClosureRoutes(app, requireCenter);
+  shagmoomReferralRoutes(app, requireCenter, useCenter);
 
   app.get('/login', async () => {
     const now = await centerStatus();

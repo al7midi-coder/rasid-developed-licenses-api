@@ -86,3 +86,15 @@
 
 بيانات الرخص والبلاغات وحفظ القرارات تمر عبر واجهة راصد الرئيسية (`RASID_API_URL`). ذاكرة شغموم (`developed_licenses.agent_lessons` و`agent_audit`) تحفظها الواجهة الرئيسية عبر `POST /api/v1/shagmoom-store` بمفتاح الإدارة فقط.
 إذا لم تُوجد الرخصة في المركز يرجع `POST /review` رسالة 404 فيها ذلك ثم آخر تحديث محفوظ في راصد وتاريخه؛ اعرضها كما هي. `POST /licenses/lookup` يرجع نفس النص في `text`.
+
+## إحالة الرخص تحت الإجراء
+| المسار | العمل |
+|---|---|
+| `POST /referral/start` | يحمّل حدود الإدارات المحفوظة في راصد، ثم يبدأ جلب «تحت المعالجة» (ميزة 3). يرفض إذا كانت الحدود ناقصة |
+| `GET /referral` | `fetching` أو `ready` مع الأعداد و`unresolved` (رقم، مقاول، وصف العمل، شارع) و`version` |
+| `POST /referral/classify` | `{items:[{licenseNumber,answer}],rest?}`؛ `answer` إما `{dependency:"غير تابع"}` أو `{dependency:"تابع",department}`. يقبل غير المفسرة فقط |
+| `POST /referral/run` | `{version}` نفس نسخة آخر ملخص. يرفض إذا بقيت رخص بلا تحديد. يحفظ ثم يحيل مرة واحدة |
+| `GET /referral/run` | `running` أو `done` أو `failed` أو `unknown` (انقطع الاتصال أثناء الإحالة: لا يُعاد تلقائيًا) |
+| `GET /referral/report.pdf`، `GET /referral/unresolved.pdf` | ملف الإحالة (صفحة لكل إدارة)، وقائمة غير المفسرة |
+
+لا يُكتب شيء في راصد قبل `/referral/run`. الإحالة ترسل إشعار الإدارات بالبريد كما في صفحة راصد.
