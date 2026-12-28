@@ -10,6 +10,8 @@
 |---|---|
 | `GET /status` | اتصال المركز ووقت انتهاء الجلسة والميزات |
 | `GET /summary` | أعداد الرخص التابعة |
+| `GET /closure-queue` | بيان صفحة «إغلاق التراخيص \| مطور» من قاعدة راصد، بلا اتصال بالمركز. فلاتر اختيارية: `department`، `stage` (`owner`/`supervisor`)، `due` (`late`/`within`) مع `days`. يرد `total` و`prompt` وأول 40 صفًا |
+| `GET /closure-queue.pdf` | القائمة كاملة بنفس الفلاتر |
 | `POST /licenses/lookup` `{"licenseNumber"}` | حالة رخصة من قاعدة راصد |
 | `POST /reports/lookup` `{"reportNumber"}` | حالة بلاغ تعدٍّ أو حادث من قاعدة راصد |
 | `POST /fetch/:feature/start` | بدء الجلب من المركز |

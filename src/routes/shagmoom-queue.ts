@@ -51,7 +51,7 @@ export function statement(items: Item[], f: Filters, updated: number, now: numbe
     const next = list.find(i => i.ends !== null && i.ends >= now);
     if (next) lines.push('', `الأقرب: ${next.number} (${left(next.ends, now)})`);
   }
-  if (updated) lines.push('', 'آخر تحديث في راصد: ' + new Intl.DateTimeFormat('ar-SA-u-ca-gregory-nu-latn', { timeZone: 'Asia/Riyadh', dateStyle: 'medium', timeStyle: 'short' }).format(updated));
+  if (updated) lines.push('', 'من قاعدة راصد. أحدث سجل بينها: ' + new Intl.DateTimeFormat('ar-SA-u-ca-gregory-nu-latn', { timeZone: 'Asia/Riyadh', dateStyle: 'medium', timeStyle: 'short' }).format(updated));
   return { list, prompt: lines.join('\n') };
 }
 
