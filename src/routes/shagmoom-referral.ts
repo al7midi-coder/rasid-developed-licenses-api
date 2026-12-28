@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { ask } from '../collector/bridge.js';
 import { config } from '../config.js';
 import { htmlToPdf } from '../services/coordination-pdf.js';
+import { classifyByReference } from '../services/route-reference.js';
 import { buildXlsx } from '../services/simple-xlsx.js';
 import { audit, bare, fail, lookup, parse, rasid, store } from './shagmoom-common.js';
 
@@ -31,16 +32,40 @@ let manual = new Map<string, { dependency: 'تابع' | 'غير تابع'; depar
 type Run = { state: 'running' | 'done' | 'failed' | 'unknown'; step: string; prompt: string; counts?: Record<string, number>; rows?: Row[]; at: number };
 let run: Run | null = null;
 /** Set when the licences came from the owner's own list (typed, a photo, a workbook) instead of the feature 3 fetch. */
-type List = { id: string; state: 'fetching' | 'ready' | 'failed'; total: number; done: number; missing: string[]; unverified: string[]; analysed: boolean; prompt: string };
+type List = { id: string; state: 'fetching' | 'ready' | 'failed'; total: number; done: number; missing: string[]; unverified: string[]; prompt: string };
 let list: List | null = null;
 
-/** The server's browser starts empty, so it gets the owner's own department boundaries before every fetch. */
+const complete = (saved: any) => Boolean(saved?.stamp) && Object.keys(LAYERS).every(k => saved.scopes?.[k] && (!saved.scopes[k].enabled || saved.layers?.[LAYERS[k as keyof typeof LAYERS]]?.length));
+/** The boundaries uploaded in Settings when all departments have them, else null: then the built-in reference decides, as on Rasid's page. */
+async function boundaries() {
+  const r = await rasid('/developed-licenses/governance/collector-scopes');
+  if (r.status !== 200) throw fail('تعذرت قراءة حدود الإدارات من راصد الآن. حاول بعد قليل.', 409);
+  return complete(r.data) ? r.data : null;
+}
+type Saved = { license_number: string; dependency: string | null; department: string | null; status: string | null };
+async function savedInRasid(numbers: string[]) {
+  const out = new Map<string, Saved>();
+  for (let i = 0; i < numbers.length; i += 2000) for (const r of (await store('saved', { licenseNumbers: numbers.slice(i, i + 2000) })).rows as Saved[]) out.set(bare(r.license_number), r);
+  return out;
+}
+/** What Rasid already says comes first; analysis decides the rest, and names the department of a dependent licence saved without one. */
+export function decide(known: Pick<Saved, 'dependency' | 'department'> | undefined, analysed: { dependency: 'تابع' | 'غير تابع'; department: string } | null): { dependency: Row['dependency']; department: string } {
+  if (known?.dependency === 'غير تابع') return { dependency: 'غير تابع', department: '' };
+  if (known?.dependency === 'تابع' && isDepartment(known.department ?? '')) return { dependency: 'تابع', department: known.department! };
+  if (known?.dependency !== 'تابع') return analysed?.dependency === 'تابع' && !analysed.department ? { dependency: null, department: '' } : analysed ?? { dependency: null, department: '' };
+  // Saved as dependent, yet no department line is near: the owner names the department instead of a guess.
+  return analysed?.department ? { dependency: 'تابع', department: analysed.department } : { dependency: null, department: '' };
+}
+function analyse(r: Row, saved: any) {
+  if (r.lat === undefined || r.lng === undefined) return null;
+  return saved ? classify(r.lat, r.lng, saved) : classifyByReference({ lat: r.lat, lng: r.lng, contractor: pick(r, 'اسم المقاول'), consultant: pick(r, 'اسم الاستشاري'), blockingOwner: pick(r, 'اسم صاحب الحظر', 'الجهات الحاضرة') });
+}
+
+/** The server's browser starts empty, so it gets the owner's own department boundaries before every fetch. Without them the reference decides after it. */
 async function loadScopes() {
-  const saved = await rasid('/developed-licenses/governance/collector-scopes');
-  if (saved.status !== 200) throw fail('تعذرت قراءة حدود الإدارات من راصد الآن. حاول بعد قليل.', 409);
-  const { layers = {}, scopes = {}, distanceMeters, adminFileName, stamp } = saved.data;
-  const missing = Object.keys(LAYERS).filter(k => !scopes[k] || (scopes[k].enabled && !layers[LAYERS[k as keyof typeof LAYERS]]?.length));
-  if (!stamp || missing.length) throw fail('حدود الإدارات (KMZ) غير مكتملة في راصد، والتحليل بدونها يعطي تبعية خاطئة. افتح راصد مرة واحدة من جهازك اللي فيه إعدادات الجامع، ثم أعد الطلب.', 409);
+  const saved = await boundaries();
+  if (!saved) return;
+  const { layers, scopes, distanceMeters, adminFileName } = saved;
   const line = (l: any) => l.points.map((p: any) => [p.longitude, p.latitude]);
   const features = (lines: any[]) => ({ type: 'FeatureCollection', features: lines.map(l => {
     const c = line(l), closed = c.length > 3 && c[0][0] === c.at(-1)[0] && c[0][1] === c.at(-1)[1];
@@ -93,19 +118,16 @@ async function search(numbers: string[], state: List) {
   };
   await pass(numbers, true, 200); if (list === state) await pass(numbers.filter(n => !found.has(n)), false, 50);
   if (list !== state) return;
-  const saved = new Map<string, any>(((await store('saved', { licenseNumbers: numbers })).rows as any[]).map(r => [bare(r.license_number), r]));
-  const scopes = await rasid('/developed-licenses/governance/collector-scopes'), ready = scopes.status === 200 && scopes.data?.stamp && Object.keys(LAYERS).every(k => scopes.data.scopes?.[k] && (!scopes.data.scopes[k].enabled || scopes.data.layers?.[LAYERS[k as keyof typeof LAYERS]]?.length));
+  const saved = await savedInRasid(numbers), scopes = await boundaries();
   const rows = [...found].map(([asked, x]): Row => {
     const info = { ...x.details, 'حالة طلب الإغلاق': x.closureRequestStatus || x.details?.['حالة طلب الإغلاق'] || '', 'انتهاء فترة المعالجة': x.processingDeadline || x.details?.['انتهاء فترة المعالجة'] || '', 'رقم أمر الإغلاق': x.closureOrderNumber || x.details?.['رقم أمر الإغلاق'] || '' };
     const known = saved.get(bare(asked)), at = point(info['إحداثيات الموقع']), base = { number: String(known?.license_number ?? (text(info['رقم الرخصة']) || asked)), info: { ...info, _summary: info }, manual: false, ...(at ?? {}) };
-    // What Rasid already says comes first; the boundaries only decide licences it does not know.
-    if (known?.dependency === 'غير تابع') return { ...base, dependency: 'غير تابع', department: '' };
-    if (known?.dependency === 'تابع' && isDepartment(known.department ?? '')) return { ...base, dependency: 'تابع', department: known.department, referred: norm(known.status) === 'تحت الاجراء' };
-    return ready && at ? { ...base, ...classify(at.lat, at.lng, scopes.data) } : { ...base, dependency: null, department: '' };
+    const row: Row = { ...base, dependency: null, department: '', referred: known?.dependency === 'تابع' && norm(known.status) === 'تحت الاجراء' };
+    return { ...row, ...decide(known, analyse(row, scopes)) };
   });
   if (list !== state) return;
   cache = { jobId, rows: [...new Map(rows.map(r => [r.number, r])).values()].sort((a, b) => a.number.localeCompare(b.number)) };
-  Object.assign(state, { state: 'ready', analysed: Boolean(ready), missing: numbers.filter(n => sure.has(n)), unverified: numbers.filter(n => !found.has(n) && !sure.has(n)) });
+  Object.assign(state, { state: 'ready', missing: numbers.filter(n => sure.has(n)), unverified: numbers.filter(n => !found.has(n) && !sure.has(n)) });
 }
 
 async function gather(): Promise<Gathered> {
@@ -130,6 +152,12 @@ async function gather(): Promise<Gathered> {
     const had = rows.get(number);
     if (!had || (row.dependency === 'تابع' && had.dependency !== 'تابع') || (!had.dependency && row.dependency)) rows.set(number, row);
   }
+  const saved = await savedInRasid([...rows.keys()]), scopes = await boundaries();
+  for (const r of rows.values()) {
+    const known = saved.get(bare(r.number));
+    // With uploaded boundaries the Collector has already analysed each licence with them; without them the reference does it here.
+    Object.assign(r, decide(known, scopes ? r.dependency && { dependency: r.dependency, department: isDepartment(r.department) ? r.department : '' } : analyse(r, null)));
+  }
   return cache = { jobId, rows: [...rows.values()].sort((a, b) => a.number.localeCompare(b.number)) };
 }
 /** The gathered rows with the owner's own answers on top. */
@@ -151,7 +179,7 @@ async function summary() {
     const lines = one ? [`الرخصة ${one.number}: ${pick(one, 'حالة طلب الإغلاق') || 'بلا طلب إغلاق'}`, ...(['اسم المقاول', 'اسم الشارع', 'الحي', 'انتهاء فترة المعالجة'] as const).flatMap(k => pick(one, k) ? [`${k}: ${pick(one, k)}`] : []), `التبعية: ${one.dependency ? [one.dependency, one.department].filter(Boolean).join(' - ') : 'غير معروفة'}${one.referred ? '، ومحالة من قبل' : ''}`]
       : [`وجدت في المركز ${rows.length} من ${list.total} رخصة`, ...[...status].sort((a, b) => b[1] - a[1]).map(([s, n]) => `• ${s}: ${n}`), '', `تابعة: ${dependent.length}`, ...DEPARTMENTS.map(d => `• ${d}: ${all[d]}`), `غير تابعة: ${rows.filter(r => r.dependency === 'غير تابع').length}`,
         ...(before ? [`محالة من قبل: ${before}`] : []), ...(refer.length ? [`تابعة وتحت إجراءات الإغلاق ولم تُحل: ${refer.length}`] : [])];
-    if (open.length && !one) lines.push(`غير معروفة التبعية: ${open.length}${list.analysed ? '' : ' (حدود الإدارات غير محفوظة في راصد، فلا أستنتج إلا المحفوظ)'}`);
+    if (open.length && !one) lines.push(`غير معروفة التبعية: ${open.length} (بلا إحداثيات، أو تابعة وليست قرب مسار أي إدارة)`);
     lines.push(...some('غير موجودة في المركز', list.missing), ...some('ما اكتمل التحقق منها', list.unverified));
     return { ok: true, state: 'ready', source: 'list', version, total: rows.length, toRefer: refer.length, departments: counts, closable: ready.map(r => r.number), unresolved: open.map(describe), prompt: lines.join('\n') };
   }
@@ -246,7 +274,7 @@ export function shagmoomReferralRoutes(app: FastifyInstance, requireCenter: () =
     const { licenseNumbers } = parse(z.object({ licenseNumbers: z.array(z.string().regex(/^\d{3,15}$/)).min(1).max(2000) }).strict(), request.body);
     notRunning();
     await requireCenter(); await audit('referral.lookup', String(licenseNumbers.length));
-    const numbers = [...new Map(licenseNumbers.map(n => [bare(n), n])).values()], state: List = list = { id: randomUUID(), state: 'fetching', total: numbers.length, done: 0, missing: [], unverified: [], analysed: false, prompt: '' };
+    const numbers = [...new Map(licenseNumbers.map(n => [bare(n), n])).values()], state: List = list = { id: randomUUID(), state: 'fetching', total: numbers.length, done: 0, missing: [], unverified: [], prompt: '' };
     jobId = state.id; cache = null; manual = new Map(); run = null; incomplete = false;
     void search(numbers, state).catch(e => {
       state.state = 'failed'; state.prompt = Number(e?.statusCode) ? e.message : 'تعذر إكمال البحث. حاول بعد قليل.';
