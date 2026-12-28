@@ -15,7 +15,7 @@ type Row = { number: string; dependency: 'تابع' | 'غير تابع' | null; 
 type Gathered = { jobId: string; rows: Row[] };
 
 const LAYERS = { transport: 'transit', main: 'main', bridge: 'bridges' } as const;
-const norm = (v: unknown) => String(v ?? '').replace(/[ً-ْـ]/g, '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/\s+/g, ' ').trim();
+export const norm = (v: unknown) => String(v ?? '').replace(/[ً-ْـ]/g, '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/\s+/g, ' ').trim();
 const UNDER_PROCESSING = /تحت معالجه الجهه (المشرفه|الاشرافيه|المالكه)/;
 const FINISHED = ['completed', 'partial'];
 const text = (v: unknown) => { const t = v == null || typeof v === 'object' ? '' : String(v).trim(); return ['undefined', 'null', 'NaN', '-', '—'].includes(t) ? '' : t; };
@@ -136,8 +136,8 @@ async function execute(rows: Row[], state: Run) {
   Object.assign(state, { state: 'done', step: '', prompt: lines.join('\n'), counts, rows: done });
 }
 
-const esc = (v: string) => v.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
-const today = () => new Intl.DateTimeFormat('ar-SA-u-ca-gregory-nu-latn', { timeZone: 'Asia/Riyadh', day: 'numeric', month: 'long', year: 'numeric' }).format(new Date());
+export const esc = (v: string) => v.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
+export const today = () => new Intl.DateTimeFormat('ar-SA-u-ca-gregory-nu-latn', { timeZone: 'Asia/Riyadh', day: 'numeric', month: 'long', year: 'numeric' }).format(new Date());
 const COLUMNS: [string, number, (r: Row) => string][] = [['رقم الرخصة', 7, r => r.number], ['رقم طلب الإغلاق', 7, r => pick(r, 'رقم أمر الإغلاق', 'رقم الإغلاق')], ['اسم المقاول', 13, r => pick(r, 'اسم المقاول')], ['اسم المشروع', 13, r => pick(r, 'اسم المشروع')],
   ['وصف العمل', 14, r => pick(r, 'وصف العمل')], ['اسم الاستشاري', 11, r => pick(r, 'اسم الاستشاري')], ['الجهة المالكة', 10, r => pick(r, 'اسم الجهة المشرفة / الجهة المالكة', 'اسم الجهة المالكة', 'اسم الجهة المشرفة')], ['الحي', 7, r => pick(r, 'الحي')], ['الشارع', 8, r => pick(r, 'اسم الشارع')], ['الإدارة', 7, r => r.department]];
 const LIST_COLUMNS: typeof COLUMNS = [['رقم الرخصة', 12, r => r.number], ['اسم المقاول', 28, r => pick(r, 'اسم المقاول')], ['وصف العمل', 34, r => pick(r, 'وصف العمل', 'اسم المشروع')], ['الشارع', 22, r => pick(r, 'اسم الشارع')]];
@@ -145,7 +145,7 @@ function table(title: string, rows: Row[], columns: typeof COLUMNS) {
   const body = rows.map((r, i) => `<tr><td>${i + 1}</td>${columns.map(([, , f]) => `<td>${esc(f(r).slice(0, 220)) || '—'}</td>`).join('')}</tr>`).join('');
   return `<section><h1>${esc(title)}</h1><p>العدد: ${rows.length} — ${today()}</p>${rows.length ? `<table><colgroup><col style="width:3%">${columns.map(([, w]) => `<col style="width:${w}%">`).join('')}</colgroup><thead><tr><th>#</th>${columns.map(([n]) => `<th>${n}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table>` : '<p class="none">لا توجد رخص.</p>'}</section>`;
 }
-async function pdf(sections: string) {
+export async function pdf(sections: string) {
   const file = await htmlToPdf(`<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><style>body{font-family:'Noto Sans Arabic','Noto Naskh Arabic',Tahoma,FreeSerif,sans-serif;font-size:10px;color:#0f172a;margin:0}section+section{break-before:page}h1{font-size:16px;color:#004d35;margin:0 0 2px}p{margin:0 0 8px;color:#475569;font-size:10px}.none{font-size:12px;margin-top:20px}table{width:100%;border-collapse:collapse;table-layout:fixed}th{background:#005845;color:#fff;font-weight:600;padding:5px 3px}td{padding:4px 3px;vertical-align:top;overflow-wrap:anywhere}th,td{border:1px solid #cbd5e1;text-align:right}tr{break-inside:avoid}tbody tr:nth-child(even){background:#f4f8f6}</style>${sections}</html>`, true);
   if (!file) throw fail('تعذر تجهيز ملف PDF الآن. الإحالة نفسها لا تتأثر.', 409);
   return file;
