@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { config } from '../config.js';
-import { pool } from '../db/pool.js';
 
 // 4xx only: DigitalOcean replaces the body of 5xx replies, which would hide the reason.
 export const fail = (message: string, statusCode: number) => Object.assign(new Error(message), { statusCode });
@@ -11,23 +10,17 @@ export const parse = <T extends z.ZodTypeAny>(schema: T, data: unknown): z.infer
 };
 export const digits = (v: string) => v.replace(/[٠-٩]/g, c => String('٠١٢٣٤٥٦٧٨٩'.indexOf(c))).replace(/[۰-۹]/g, c => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(c))).replace(/\s/g, '');
 
-// Shagmoom's own tables live in their own schema: this component's database is not Rasid's.
-/** Runs setup SQL once per process; a failure is retried on the next call. */
-export function once(sql: string) {
-  let ready: Promise<unknown> | null = null;
-  return () => (ready ??= pool.query(sql).catch(e => { ready = null; throw e; }));
+/** One operation on Shagmoom's memory, kept by the main API (routes/shagmoom-store.ts there). */
+export async function store(op: string, args: Record<string, unknown> = {}): Promise<any> {
+  const r = await rasid('/shagmoom-store', { op, ...args });
+  if (r.status !== 200 || !r.data?.ok) throw fail('سجل التعلم غير متاح الآن. حاول بعد قليل.', 409);
+  return r.data;
 }
-const auditTable = once(`CREATE SCHEMA IF NOT EXISTS shagmoom; CREATE TABLE IF NOT EXISTS shagmoom.agent_audit (id bigserial PRIMARY KEY, actor text NOT NULL, operation text NOT NULL, target text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now())`);
-/**
- * Written before the operation runs. The server log always gets the line; the table too when this
- * component's database account may create it. Decisions are also in Rasid's own closure history.
- */
+
+/** The server log always gets the line before the operation runs; the shared audit table gets it when reachable. */
 export async function audit(operation: string, target = '') {
   console.log(JSON.stringify({ audit: 'shagmoom', operation, target, at: new Date().toISOString() }));
-  try {
-    await auditTable();
-    await pool.query('INSERT INTO shagmoom.agent_audit(actor,operation,target) VALUES($1,$2,$3)', ['shagmoom', operation, target]);
-  } catch { /* already in the log */ }
+  void store('audit', { operation, target }).catch(() => {}); // already in the log; a slow store must not delay the owner
 }
 
 /** Calls Rasid's main API. Returns the status with the parsed body; never throws on an HTTP error. */
@@ -68,9 +61,9 @@ export function describeSaved(row: any) {
   return `آخر تحديث في راصد${Number.isNaN(date.getTime()) ? '' : ` (${when.format(date)})`}:\n` + lines.filter(([, v]) => v !== null && v !== undefined && v !== '').map(([k, v]) => `• ${k}: ${v}`).join('\n');
 }
 
-/** Logs, once at start, what the gateway can actually reach. Booleans and counts only. */
+/** Logs, once at start, what the gateway can actually reach. Status codes and booleans only. */
 export async function selfCheck() {
-  const [read, write, tables] = await Promise.all([rasid('/developed-licenses/summary'), rasid('/shagmoom-write-check', {}), auditTable().then(() => true, () => false)]);
-  // write 404 = token accepted (the path does not exist); 401 = this component's API_ADMIN_TOKEN differs from the main one's.
-  console.log(JSON.stringify({ selfCheck: 'shagmoom', rasidRead: read.status, rasidWrite: write.status, ownTables: tables, key: Boolean(config.SHAGMOOM_API_KEY), owner: Boolean(config.SHAGMOOM_OWNER_EMAIL), pin: Boolean(config.SHAGMOOM_DECISION_PIN), proxy: Boolean(config.CENTER_PROXY_SERVER) }));
+  const [read, memory] = await Promise.all([rasid('/developed-licenses/summary'), rasid('/shagmoom-store', { op: 'check' })]);
+  // memory 200 = token accepted and tables ready; 401 = this component's API_ADMIN_TOKEN differs; 404 = main API not updated yet.
+  console.log(JSON.stringify({ selfCheck: 'shagmoom', rasidRead: read.status, memory: memory.status, key: Boolean(config.SHAGMOOM_API_KEY), owner: Boolean(config.SHAGMOOM_OWNER_EMAIL), pin: Boolean(config.SHAGMOOM_DECISION_PIN), proxy: Boolean(config.CENTER_PROXY_SERVER) }));
 }
