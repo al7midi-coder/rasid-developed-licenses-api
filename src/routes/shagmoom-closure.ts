@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { ask } from '../collector/bridge.js';
 import { config } from '../config.js';
 import { pool } from '../db/pool.js';
-import { audit, digits, fail, once, parse } from './shagmoom-common.js';
+import { audit, canSaveToRasid, describeSaved, digits, fail, once, parse, rasid, savedLicense } from './shagmoom-common.js';
 
 // Review a closure request, decide on it (the owner's PIN opens decisions for 8 hours, then each one needs a yes), and keep every decision as a lesson.
 // The Collector's own executor does the work in the Center: it re-reads the request before deciding,
@@ -18,11 +18,11 @@ const NOT_SENT = new Set(['UNSUPPORTED_DECISION', 'INVALID_LICENSE_NUMBER', 'REJ
 const DECISIONS = { accept: 'مقبول', return: 'مرفوض' } as const;
 type Decision = keyof typeof DECISIONS;
 
-const lessonsTable = once(`CREATE TABLE IF NOT EXISTS developed_licenses.agent_lessons (
+const lessonsTable = once(`CREATE SCHEMA IF NOT EXISTS shagmoom; CREATE TABLE IF NOT EXISTS shagmoom.agent_lessons (
   id uuid PRIMARY KEY, source text NOT NULL, license_number text NOT NULL, flow_id text NOT NULL DEFAULT '',
   decision text, reason text, note text, image_codes text[] NOT NULL DEFAULT '{}',
   agent_recommendation text, agent_finding text, agent_confidence real, created_at timestamptz NOT NULL DEFAULT now());
-  CREATE UNIQUE INDEX IF NOT EXISTS agent_lessons_history_uq ON developed_licenses.agent_lessons(flow_id) WHERE source='history'`);
+  CREATE UNIQUE INDEX IF NOT EXISTS agent_lessons_history_uq ON shagmoom.agent_lessons(flow_id) WHERE source='history'`);
 
 const licenseNo = z.string().max(30).transform(digits).pipe(z.string().regex(/^\d{3,15}$/));
 const codes = z.array(z.string().regex(/^[0-9A-Za-z]{5,24}$/)).max(20).default([]);
@@ -89,7 +89,7 @@ function checkPin(pin: string) {
 
 async function saveLesson(l: { source: string; licenseNumber: string; flowId?: string; decision?: string | null; reason?: string; note?: string; imageCodes?: string[]; opinion?: Pending['opinion'] }) {
   await lessonsTable();
-  const { rows } = await pool.query(`INSERT INTO developed_licenses.agent_lessons(id,source,license_number,flow_id,decision,reason,note,image_codes,agent_recommendation,agent_finding,agent_confidence) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING RETURNING id`,
+  const { rows } = await pool.query(`INSERT INTO shagmoom.agent_lessons(id,source,license_number,flow_id,decision,reason,note,image_codes,agent_recommendation,agent_finding,agent_confidence) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING RETURNING id`,
     [randomUUID(), l.source, l.licenseNumber, l.flowId ?? '', l.decision ?? null, l.reason || null, l.note || null, l.imageCodes ?? [], l.opinion?.recommendation ?? null, l.opinion?.finding ?? null, l.opinion?.confidence ?? null]);
   return rows[0]?.id as string | undefined;
 }
@@ -97,11 +97,11 @@ async function saveLesson(l: { source: string; licenseNumber: string; flowId?: s
 export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter: () => Promise<void>) {
   /** Same endpoint the Rasid page uses after a decision: updates Rasid's database, its history and the Collector sheets. */
   async function saveToRasid(d: Pending, decision: string, centerStatus: string, centerReason: string) {
-    const { rows } = await pool.query(`SELECT id FROM developed_licenses.licenses WHERE license_number=$1 LIMIT 1`, [d.licenseNumber]);
-    if (!rows[0]) return 'الرخصة غير محفوظة في قاعدة راصد، فلم تُحدَّث حالتها هناك.';
+    const saved = await savedLicense(d.licenseNumber);
+    if (!saved) return 'الرخصة غير محفوظة ضمن الرخص التابعة في راصد، فلم تُحدَّث حالتها هناك.';
     for (let i = 0; i < 3; i++) {
-      const r = await app.inject({ method: 'POST', url: `/api/v1/developed-licenses/exports/closure-decision-synced/${rows[0].id}`, headers: { authorization: `Bearer ${config.API_ADMIN_TOKEN}` }, payload: { decision, rejectionReason: decision === 'مرفوض' ? d.reason || centerReason || 'سبب الإعادة حسب المركز' : undefined, actor: ACTOR, centerApplied: true, centerStatus, centerReason, source: 'shagmoom' } });
-      if (r.statusCode === 200) return r.json()?.sheetSync?.ok === false ? 'تحدّثت قاعدة راصد، وتعذر تحديث شيت الجامع.' : undefined;
+      const r = await rasid(`/developed-licenses/exports/closure-decision-synced/${saved.id}`, { decision, rejectionReason: decision === 'مرفوض' ? d.reason || centerReason || 'سبب الإعادة حسب المركز' : undefined, actor: ACTOR, centerApplied: true, centerStatus, centerReason, source: 'shagmoom' });
+      if (r.status === 200) return r.data?.sheetSync?.ok === false ? 'تحدّثت قاعدة راصد، وتعذر تحديث شيت الجامع.' : undefined;
       if (i < 2) await new Promise(x => setTimeout(x, 2000 * (i + 1)));
     }
     return 'نُفذ القرار في المركز، لكن تعذر تحديث قاعدة راصد. حدّث حالة الرخصة من صفحة راصد.';
@@ -138,7 +138,12 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
   app.post('/review', async request => {
     const { licenseNumber } = parse(z.object({ licenseNumber: licenseNo }).strict(), request.body);
     await requireCenter(); await audit('closure.review', licenseNumber);
-    const v = await readLive(licenseNumber);
+    const v = await readLive(licenseNumber).catch(async e => {
+      // Nothing usable from the Center: say so, then give Rasid's last saved copy with its date.
+      const saved = await savedLicense(licenseNumber).catch(() => undefined);
+      const extra = saved ? describeSaved(saved) : saved === null ? 'وليست محفوظة ضمن الرخص التابعة في راصد.' : 'وتعذرت قراءة بيانات راصد أيضًا.';
+      throw fail(`${String(e.message || e).replace(saved ? ' تأكد من الرقم أو أعد المحاولة.' : /^$/, '')}\n\n${extra}`, 404);
+    });
     for (const [k, x] of reviews) if (Date.now() - x.at > 24 * 60 * 60 * 1000) reviews.delete(k);
     reviews.set(keyOf(licenseNumber), { at: Date.now(), view: v, imageCodes: [] });
     return { ok: true, ...v, canDecide: SUPERVISOR.test(v.status), ...decisionAccess() };
@@ -162,7 +167,7 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     const { code } = parse(z.object({ code: z.string().regex(/^[0-9A-Za-z]{5,24}$/) }), request.params);
     if (!known.has(code)) {
       await lessonsTable();
-      const { rowCount } = await pool.query(`SELECT 1 FROM developed_licenses.agent_lessons WHERE $1=ANY(image_codes) LIMIT 1`, [code]);
+      const { rowCount } = await pool.query(`SELECT 1 FROM shagmoom.agent_lessons WHERE $1=ANY(image_codes) LIMIT 1`, [code]);
       if (!rowCount) throw fail('راجع الرخصة أولًا ثم اطلب مرفقاتها.', 404);
     }
     await requireCenter();
@@ -195,7 +200,8 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     await audit('closure.prepare', `${b.licenseNumber}:${b.decision}`);
     for (const [id, d] of decisions) if (d.state === 'awaiting_confirm' ? d.licenseNumber === b.licenseNumber || Date.now() - d.at > PENDING_MS : Date.now() - d.at > 24 * LOCK_MS) decisions.delete(id);
     const place = [v.details['اسم المقاول'], v.details['اسم الشارع']].filter(Boolean).join('، ');
-    const d: Pending = { id: randomUUID(), ...b, imageCodes, images, opinion: told?.opinion, flowId: v.flowId, status: v.status, at: Date.now(), state: 'awaiting_confirm', prompt: `الرخصة ${b.licenseNumber}${place ? ` (${place})` : ''}\nالقرار: ${b.decision === 'accept' ? 'قبول وإغلاق' : 'إعادة للمقاول'}${b.reason && b.decision === 'return' ? `\nالسبب: ${b.reason}` : ''}\n${unlocked() ? 'أنفذ؟ (نعم / لا)' : 'للتنفيذ أرسل رمزك السري. يبقى مفتوحًا 8 ساعات.'} لا يمكن التراجع بعد التنفيذ.` };
+    const savable = await canSaveToRasid();
+    const d: Pending = { id: randomUUID(), ...b, imageCodes, images, opinion: told?.opinion, flowId: v.flowId, status: v.status, at: Date.now(), state: 'awaiting_confirm', prompt: `الرخصة ${b.licenseNumber}${place ? ` (${place})` : ''}\nالقرار: ${b.decision === 'accept' ? 'قبول وإغلاق' : 'إعادة للمقاول'}${b.reason && b.decision === 'return' ? `\nالسبب: ${b.reason}` : ''}\n${unlocked() ? 'أنفذ؟ (نعم / لا)' : 'للتنفيذ أرسل رمزك السري. يبقى مفتوحًا 8 ساعات.'} لا يمكن التراجع بعد التنفيذ.${savable ? '' : '\nتنبيه: القرار ينفذ في المركز فقط، وحالته في راصد لن تتحدث تلقائيًا.'}` };
     decisions.set(d.id, d);
     return { ...show(d), pinRequired: !unlocked(), expiresInMs: PENDING_MS };
   });
@@ -238,17 +244,17 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
   app.get('/lessons', async request => {
     const q = parse(z.object({ decision: z.enum(['accept', 'return']).optional(), source: z.enum(['decision', 'note', 'history']).optional(), search: z.string().max(100).optional(), limit: z.coerce.number().int().min(1).max(200).default(50), offset: z.coerce.number().int().min(0).default(0) }), request.query);
     await lessonsTable();
-    const { rows } = await pool.query(`SELECT id,source,license_number,flow_id,decision,reason,note,image_codes,agent_recommendation,agent_finding,agent_confidence,created_at FROM developed_licenses.agent_lessons WHERE ($1::text IS NULL OR decision=$1) AND ($2::text IS NULL OR source=$2) AND ($3::text IS NULL OR position($3 in concat_ws(' ',reason,note,agent_finding))>0) ORDER BY created_at DESC,id LIMIT $4 OFFSET $5`, [q.decision ?? null, q.source ?? null, q.search || null, q.limit, q.offset]);
+    const { rows } = await pool.query(`SELECT id,source,license_number,flow_id,decision,reason,note,image_codes,agent_recommendation,agent_finding,agent_confidence,created_at FROM shagmoom.agent_lessons WHERE ($1::text IS NULL OR decision=$1) AND ($2::text IS NULL OR source=$2) AND ($3::text IS NULL OR position($3 in concat_ws(' ',reason,note,agent_finding))>0) ORDER BY created_at DESC,id LIMIT $4 OFFSET $5`, [q.decision ?? null, q.source ?? null, q.search || null, q.limit, q.offset]);
     return { ok: true, lessons: rows };
   });
 
   // How often the agent's recommendation matched the owner's decision: all time, and the latest 100.
   app.get('/lessons/accuracy', async () => {
     await lessonsTable();
-    const judged = `SELECT decision,agent_recommendation AS rec FROM developed_licenses.agent_lessons WHERE source='decision' AND agent_recommendation IS NOT NULL ORDER BY created_at DESC`;
+    const judged = `SELECT decision,agent_recommendation AS rec FROM shagmoom.agent_lessons WHERE source='decision' AND agent_recommendation IS NOT NULL ORDER BY created_at DESC`;
     const score = `count(*)::int AS judged, count(*) FILTER (WHERE rec=decision)::int AS agreed, count(*) FILTER (WHERE rec='accept' AND decision='return')::int AS missed_defects`;
     const [all, last, reasons] = await Promise.all([pool.query(`SELECT ${score} FROM (${judged}) t`), pool.query(`SELECT ${score} FROM (${judged} LIMIT 100) t`),
-      pool.query(`SELECT source,reason,count(*)::int AS count FROM developed_licenses.agent_lessons WHERE decision='return' AND reason IS NOT NULL GROUP BY 1,2 ORDER BY 3 DESC LIMIT 20`)]);
+      pool.query(`SELECT source,reason,count(*)::int AS count FROM shagmoom.agent_lessons WHERE decision='return' AND reason IS NOT NULL GROUP BY 1,2 ORDER BY 3 DESC LIMIT 20`)]);
     const pct = (r: any) => ({ judged: r.judged, agreed: r.agreed, missedDefects: r.missed_defects, percent: r.judged ? Math.round(100 * r.agreed / r.judged) : null });
     return { ok: true, allTime: pct(all.rows[0]), last100: pct(last.rows[0]), topReturnReasons: reasons.rows };
   });
@@ -262,7 +268,7 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     if (!list?.ok) throw fail('تعذر قراءة سجل الطلبات من المركز.', 409);
     const returned = (list.rows || []).filter((r: any) => /معاد|مرفوض/.test(r.stText) && /مشرف|شراف/.test(r.stText));
     await lessonsTable();
-    const seen = new Set((await pool.query(`SELECT flow_id FROM developed_licenses.agent_lessons WHERE flow_id=ANY($1) AND source<>'note'`, [returned.map((r: any) => String(r.id))])).rows.map(r => r.flow_id));
+    const seen = new Set((await pool.query(`SELECT flow_id FROM shagmoom.agent_lessons WHERE flow_id=ANY($1) AND source<>'note'`, [returned.map((r: any) => String(r.id))])).rows.map(r => r.flow_id));
     const fresh = returned.filter((r: any) => !seen.has(String(r.id)));
     let added = 0, unread = 0;
     for (let i = 0; i < fresh.length; i += 12) {
@@ -280,7 +286,7 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
   app.get('/lessons/:id/files', async request => {
     const { id } = parse(z.object({ id: z.string().uuid() }), request.params);
     await lessonsTable();
-    const { rows } = await pool.query(`SELECT flow_id FROM developed_licenses.agent_lessons WHERE id=$1`, [id]);
+    const { rows } = await pool.query(`SELECT flow_id FROM shagmoom.agent_lessons WHERE id=$1`, [id]);
     if (!rows[0]?.flow_id) throw fail('هذه الملاحظة غير مرتبطة بطلب إغلاق.', 404);
     await requireCenter();
     const v = await readFlow(rows[0].flow_id);

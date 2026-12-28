@@ -3,9 +3,8 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { ask, centerIsConnected, claim } from '../collector/bridge.js';
 import { config } from '../config.js';
-import { pool } from '../db/pool.js';
 import { decisionAccess, shagmoomClosureRoutes } from './shagmoom-closure.js';
-import { audit, digits, fail, parse } from './shagmoom-common.js';
+import { audit, describeSaved, digits, fail, parse, rasidRead, savedLicense } from './shagmoom-common.js';
 
 // Gateway for Shagmoom, the MADAR agent. A fixed list of named operations: it cannot forward an
 // arbitrary message to the Collector. Accept/return lives in shagmoom-closure.ts behind the owner's PIN.
@@ -103,6 +102,12 @@ async function jobStatus(feature: Feature) {
 }
 
 export async function shagmoomRoutes(app: FastifyInstance) {
+  app.setErrorHandler((error: any, request, reply) => {
+    const known = Number(error?.statusCode) >= 400 && Number(error?.statusCode) < 500;
+    if (!known) request.log.error(error);
+    const statusCode = known ? Number(error.statusCode) : 409;
+    reply.code(statusCode).send({ statusCode, error: 'shagmoom', message: known ? error.message : 'عطل داخلي في بوابة راصد، وسُجل. حاول بعد قليل.' });
+  });
   app.addHook('onRequest', async (request, reply) => { authenticate(request); reply.header('cache-control', 'no-store'); });
 
   app.get('/status', async () => {
@@ -159,23 +164,27 @@ export async function shagmoomRoutes(app: FastifyInstance) {
 
   app.get('/summary', async () => {
     await audit('summary');
-    const { rows } = await pool.query(`SELECT count(*)::int total, count(*) FILTER (WHERE status='تحت الإجراء')::int under_procedure, count(*) FILTER (WHERE closure_request_status='مغلق أوليًا')::int initially_closed, count(*) FILTER (WHERE closure_request_status='مغلق')::int closed FROM developed_licenses.licenses WHERE dependency='تابع'`);
-    return { ok: true, dependentLicenses: rows[0] };
+    const r = await rasidRead('/developed-licenses/summary');
+    return { ok: true, dependentLicenses: { total: r.total, under_procedure: r.pending, initially_closed: r.initially_closed, closed: r.closed } };
   });
 
   app.post('/licenses/lookup', async request => {
     const { licenseNumber } = parse(z.object({ licenseNumber: z.string().trim().min(3).max(120) }).strict(), request.body);
     await audit('license.lookup', licenseNumber);
-    const { rows } = await pool.query(`SELECT license_number,dependency,department,status AS internal_status,closure_request_status,contractor,processing_deadline,updated_at FROM developed_licenses.licenses WHERE license_number=$1 LIMIT 1`, [licenseNumber]);
-    return { ok: true, license: rows[0] ?? null };
+    const row = await savedLicense(licenseNumber);
+    return { ok: true, license: row, text: row ? describeSaved(row) : null };
   });
 
   app.post('/reports/lookup', async request => {
     const { reportNumber } = parse(z.object({ reportNumber: z.string().trim().min(1).max(60) }).strict(), request.body);
     await audit('report.lookup', reportNumber);
     // Names and phone numbers of complainants stay out of the reply.
-    const { rows } = await pool.query(`SELECT kind,report_number,data->>'statusName' AS status,data->>'street' AS street,coalesce(data->'manual'->>'dependency',data->>'dependency') AS dependency,coalesce(data->'manual'->>'department',data->>'department') AS department,data->>'createdAt' AS created_at,updated_at FROM developed_licenses.encroachment_records WHERE report_number=$1`, [reportNumber]);
-    return { ok: true, reports: rows };
+    const reports: unknown[] = [];
+    for (let offset = 0; ; offset += 5000) {
+      const { records } = await rasidRead(`/encroachments?limit=5000&offset=${offset}`);
+      for (const r of records) if (String(r.reportNumber ?? '') === reportNumber) reports.push({ kind: r.__kind, report_number: reportNumber, status: r.statusName ?? null, street: r.street ?? null, dependency: r.manual?.dependency ?? r.dependency ?? null, department: r.manual?.department ?? r.department ?? null, created_at: r.createdAt ?? null, updated_at: r.__updatedAt ?? null });
+      if (records.length < 5000) return { ok: true, reports };
+    }
   });
 
   app.post('/fetch/:feature/start', async request => {

@@ -27,6 +27,8 @@ const schema=z.object({
   SHAGMOOM_DECISION_PIN:z.string().regex(/^\d{6,12}$/).optional(),
   // The Rasid account whose Center session Shagmoom may use.
   SHAGMOOM_OWNER_EMAIL:z.string().email().transform(x=>x.toLowerCase()).optional(),
+  // Rasid's main API: the only place Shagmoom reads licences from and records decisions in.
+  RASID_API_URL:z.string().url().default('https://api.sustaqua.com/api/v1'),
   RASID_AUTH_URL:z.string().url().default('https://api.sustaqua.com/api/v1/auth/login'),
   CURRENT_DATABASE_URL:z.string().optional(),
   STATEMENT_TIMEOUT_MS:z.coerce.number().default(15000),
