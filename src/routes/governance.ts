@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { config } from '../config.js';
 import { pool } from '../db/pool.js';
 
 const actorSchema = z.object({
@@ -62,6 +63,20 @@ const routeSchema = z.object({
     type: z.literal('FeatureCollection'),
     features: z.array(z.unknown())
   }),
+  actor: actorSchema
+});
+
+const scopeLines = z.array(z.object({
+  name: z.string().max(300).default(''),
+  points: z.array(z.object({ latitude: z.number().finite(), longitude: z.number().finite() })).min(2).max(200000)
+})).max(50000);
+const scopeMeta = z.object({ label: z.string().max(200), enabled: z.boolean(), thresholdM: z.number().min(1).max(5000), fileName: z.string().max(500).default('') });
+const scopesSchema = z.object({
+  stamp: z.string().datetime(),
+  distanceMeters: z.number().min(1).max(5000).default(50),
+  adminFileName: z.string().max(500).default(''),
+  scopes: z.object({ transport: scopeMeta.optional(), main: scopeMeta.optional(), bridge: scopeMeta.optional() }).refine(s => Object.keys(s).length > 0),
+  layers: z.object({ administration: scopeLines.optional(), transit: scopeLines.optional(), main: scopeLines.optional(), bridges: scopeLines.optional() }),
   actor: actorSchema
 });
 
@@ -165,6 +180,24 @@ export async function governanceRoutes(app: FastifyInstance) {
       updatedAt: new Date().toISOString()
     });
     return { ok: true, row: mapRoute(saved) };
+  });
+
+  // The department boundaries from the collector's Settings, so the server-side collector classifies with the same ones.
+  // Anyone may read which files and distances are in force; the geometry itself goes only to a caller with the admin token.
+  app.get('/collector-scopes', async request => {
+    const saved = await readSettings('governance:collector-scopes');
+    const { layers, ...meta } = (saved?.settings || {}) as Record<string, unknown>;
+    const full = Boolean(config.API_ADMIN_TOKEN) && request.headers.authorization === `Bearer ${config.API_ADMIN_TOKEN}`;
+    return { ok: true, saved: Boolean(saved), ...meta, ...(full ? { layers: layers || {} } : {}) };
+  });
+
+  app.put('/collector-scopes', async request => {
+    const body = scopesSchema.parse(request.body);
+    const saved = await readSettings('governance:collector-scopes');
+    // Two browsers may hold different settings: the latest edit wins, whichever page happens to be opened last.
+    if (saved && String(saved.settings.stamp) >= body.stamp) return { ok: true, stored: false, stamp: saved.settings.stamp };
+    await writeSettings('governance:collector-scopes', 'Collector Department Scopes', body);
+    return { ok: true, stored: true, stamp: body.stamp };
   });
 
   app.get('/encroachments', async () => {
