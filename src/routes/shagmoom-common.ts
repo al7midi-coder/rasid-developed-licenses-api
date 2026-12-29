@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { readFileSync } from 'node:fs';
 import { ask } from '../collector/bridge.js';
 import { config } from '../config.js';
 
@@ -85,4 +86,16 @@ export async function selfCheck() {
   const [read, memory] = await Promise.all([rasid('/developed-licenses/summary'), rasid('/shagmoom-store', { op: 'check' })]);
   // memory 200 = token accepted and tables ready; 401 = this component's API_ADMIN_TOKEN differs; 404 = main API not updated yet.
   console.log(JSON.stringify({ selfCheck: 'shagmoom', rasidRead: read.status, memory: memory.status, key: Boolean(config.SHAGMOOM_API_KEY), owner: Boolean(config.SHAGMOOM_OWNER_EMAIL), pin: Boolean(config.SHAGMOOM_DECISION_PIN), proxy: Boolean(config.CENTER_PROXY_SERVER) }));
+}
+
+/** Megabytes used by the whole container, browser included, and its limit. null where the system does not tell. */
+export function memory() {
+  const mb = (...files: string[]) => { for (const f of files) try { const n = Number(readFileSync('/sys/fs/cgroup/' + f, 'utf8')); if (Number.isFinite(n) && n < 1e13) return Math.round(n / 1048576); } catch { /* the other version */ } return null; };
+  return { usedMb: mb('memory.current', 'memory/memory.usage_in_bytes'), limitMb: mb('memory.max', 'memory/memory.limit_in_bytes') };
+}
+const started = Date.now();
+/** For the owner: a service that restarted a few minutes ago has lost the Center session, and near its limit it will do so again. */
+export function serviceState() {
+  const { usedMb, limitMb } = memory(), min = Math.round((Date.now() - started) / 60000);
+  return `خدمة الجامع تعمل منذ ${min < 120 ? `${min} دقيقة` : `${Math.floor(min / 60)} ساعة`}${usedMb ? `، والذاكرة ${usedMb}${limitMb ? ` من ${limitMb}` : ''} ميجابايت` : ''}.`;
 }
