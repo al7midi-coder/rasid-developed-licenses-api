@@ -3,7 +3,8 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { ask } from '../collector/bridge.js';
 import { audit, bare, digits, fail, lookup, parse, rasid, store } from './shagmoom-common.js';
-import { norm } from './shagmoom-referral.js';
+import { DEPARTMENTS, esc, licenceLink, norm, pdf, today } from './shagmoom-referral.js';
+import { departmentOf, OTHER, OUTSIDE } from './shagmoom-queue.js';
 
 // Brings what Rasid holds up to date with the Center. Two jobs, one at a time:
 // - closure: the licences of the page «إغلاق التراخيص | مطور», like its button «تحديث بيانات التراخيص»;
@@ -66,12 +67,36 @@ const tail = (w: { failed: string[]; sheet: boolean }, refer: Change[]) => [
   w.failed.length ? `\nتعذر حفظ (${w.failed.length}): ${w.failed.slice(0, 20).join('، ')}${w.failed.length > 20 ? '…' : ''}` : '',
   w.sheet ? '' : '\nتحدّثت قاعدة راصد، وتعذر تحديث بعض شيت الجامع. قد ترجع الحالة القديمة مع المزامنة القادمة، فأعد التحديث لاحقًا.'].filter(Boolean);
 
+// ---- The report: what became of every licence, for each sub-department.
+export const GROUPS = { closed: 'أُغلقت (مقبول)', returned: 'معادة إلى المقاول', elsewhere: 'انتقلت إلى جهة أخرى', refer: 'صارت بانتظارنا ولم تُحل', licence: 'تغيّرت حالة الرخصة', supervisor: 'باقية لدى الجهة المشرفة', owner: 'باقية لدى الجهة المالكة', failed: 'تعذر حفظها', unread: 'لم تُقرأ من المركز' } as const;
+export type Group = keyof typeof GROUPS;
+export type Line = { number: string; department: string; contractor?: string; street?: string; before: string; after: string; group: Group };
+const KEYS = Object.keys(GROUPS) as Group[], ALL_DEPARTMENTS = [...DEPARTMENTS, OTHER, OUTSIDE];
+/** Always the three sub-departments; the other two only when they hold something. */
+const departmentsIn = (lines: Line[]) => ALL_DEPARTMENTS.filter(d => (DEPARTMENTS as readonly string[]).includes(d) || lines.some(l => l.department === d));
+export const distribution = (lines: Line[]) => departmentsIn(lines).flatMap(d => {
+  const mine = lines.filter(l => l.department === d), parts = KEYS.map(k => [GROUPS[k], mine.filter(l => l.group === k).length] as const).filter(([, n]) => n);
+  return [`*${d}* (${mine.length})`, ...parts.map(([label, n]) => `• ${label}: ${n}`)];
+});
+const groupOf = (closure: string): Group => { const d = decisionOf(closure); return d === 'مقبول' ? 'closed' : d ? 'returned' : /المالكه/.test(norm(closure)) ? 'owner' : waiting(closure) ? 'supervisor' : 'elsewhere'; };
+export function reportHtml(title: string, lines: Line[]) {
+  const departments = departmentsIn(lines), used = KEYS.filter(k => lines.some(l => l.group === k)), cell = (v: unknown) => `<td>${esc(String(v ?? '').slice(0, 160)) || '—'}</td>`;
+  const count = (d: string | null, k: Group | null) => lines.filter(l => (!d || l.department === d) && (!k || l.group === k)).length, wide = lines.some(l => l.contractor || l.street);
+  const summary = `<section><h1>${esc(title)}</h1><p>العدد: ${lines.length} — ${today()}. اضغط رقم الرخصة لفتحها في راصد.</p><table><thead><tr><th>الإدارة</th>${used.map(k => `<th>${GROUPS[k]}</th>`).join('')}<th>المجموع</th></tr></thead><tbody>${[...departments, null].map(d => `<tr>${cell(d ?? 'المجموع')}${used.map(k => cell(count(d, k))).join('')}${cell(count(d, null))}</tr>`).join('')}</tbody></table></section>`;
+  const head = ['#', 'رقم الرخصة', ...(wide ? ['اسم المقاول', 'الشارع'] : []), 'في راصد قبل التحديث', 'في المركز الآن'], widths = wide ? [4, 11, 27, 18, 20, 20] : [6, 16, 39, 39];
+  const pages = departments.filter(d => count(d, null)).map(d => `<section><h1>${esc(d)}</h1><p>العدد: ${count(d, null)}</p>${used.filter(k => count(d, k)).map(k => {
+    const rows = lines.filter(l => l.department === d && l.group === k);
+    return `<h2>${GROUPS[k]}: ${rows.length}</h2><table><colgroup>${widths.map(w => `<col style="width:${w}%">`).join('')}</colgroup><thead><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map((l, i) => `<tr>${cell(i + 1)}<td>${licenceLink(l.number)}</td>${wide ? cell(l.contractor) + cell(l.street) : ''}${cell(l.before)}${cell(l.after)}</tr>`).join('')}</tbody></table><p style="margin-top:4px">الأرقام للنسخ:</p><p class="copy">${rows.map(l => esc(l.number)).join(' ')}</p>`;
+  }).join('')}</section>`);
+  return summary + pages.join('');
+}
+
 type Kind = 'closure' | 'all';
-type Job = { id: string; kind: Kind; state: 'running' | 'ready' | 'done' | 'failed'; step: string; prompt: string; at: number; changes: Change[] };
+type Job = { id: string; kind: Kind; state: 'running' | 'ready' | 'done' | 'failed'; step: string; prompt: string; at: number; changes: Change[]; lines: Line[] };
 let job: Job | null = null;
 const READY_MS = 30 * 60 * 1000;
 const NAMES: Record<Kind, string> = { closure: 'تحديث رخص صفحة الإغلاق', all: 'التحديث الشامل' };
-const show = (j: Job) => ({ ok: j.state !== 'failed', id: j.id, kind: j.kind, state: j.state, prompt: j.state === 'running' ? `${NAMES[j.kind]} يعمل. ${j.step}` : j.prompt, changes: j.state === 'ready' ? j.changes.filter(c => c.how !== 'refer').length : undefined });
+const show = (j: Job) => ({ ok: j.state !== 'failed', id: j.id, kind: j.kind, state: j.state, prompt: j.state === 'running' ? `${NAMES[j.kind]} يعمل. ${j.step}` : j.prompt, changes: j.state === 'ready' ? j.changes.filter(c => c.how !== 'refer').length : undefined, report: j.state === 'done' && j.lines.length > 0 });
 function run(j: Job, work: () => Promise<void>) {
   j.state = 'running';
   void work().catch(e => { j.state = 'failed'; j.prompt = `توقف ${NAMES[j.kind]}. ${Number(e?.statusCode) >= 400 && Number(e?.statusCode) < 500 ? e.message : 'عطل غير متوقع في بوابة راصد.'}`; if (!e?.statusCode) console.error(e); })
@@ -79,11 +104,11 @@ function run(j: Job, work: () => Promise<void>) {
 }
 function begin(kind: Kind) {
   if (job?.state === 'running') throw fail(`${NAMES[job.kind]} يعمل الآن. أبلغك إذا انتهى.`, 409);
-  return job = { id: randomUUID(), kind, state: 'running', step: '', prompt: '', at: Date.now(), changes: [] };
+  return job = { id: randomUUID(), kind, state: 'running', step: '', prompt: '', at: Date.now(), changes: [], lines: [] };
 }
 
 async function refreshClosure(j: Job) {
-  const numbers = [...new Set(((await store('closureQueue')).rows as any[]).filter(r => waiting(r.closure_status)).map(r => String(r.license_number)))];
+  const queue = new Map(((await store('closureQueue')).rows as any[]).filter(r => waiting(r.closure_status)).map(r => [String(r.license_number), r])), numbers = [...queue.keys()];
   if (!numbers.length) { j.state = 'done'; j.prompt = 'ما فيه رخص في صفحة الإغلاق تحتاج تحديث.'; return; }
   const saved = await savedState(numbers), seen = new Map<string, any>(); let checked = 0;
   for (const part of chunks(numbers, 100)) {
@@ -96,20 +121,30 @@ async function refreshClosure(j: Job) {
     }
     checked += part.length;
   }
-  const count = { 'مقبول': 0, 'مرفوض': 0, supervisor: 0, owner: 0, other: 0 }, unread: string[] = [];
+  const unread: string[] = [];
   for (const n of numbers) {
-    const x = seen.get(bare(n)), s = saved.get(bare(n));
-    if (!x || !s) { unread.push(n); continue; }
-    const closure = String(x.closureRequestStatus || x.details?.['حالة طلب الإغلاق']), d = decisionOf(closure);
-    count[d ?? (/المالكه/.test(norm(closure)) ? 'owner' : waiting(closure) ? 'supervisor' : 'other')]++;
+    const x = seen.get(bare(n)), s = saved.get(bare(n)), q = queue.get(n);
+    const line = { number: n, department: departmentOf(q.dependency, q.department), contractor: String(q.contractor ?? '').trim(), street: String(q.street ?? '').trim(), before: String(q.closure_status) };
+    if (!x || !s) { unread.push(n); j.lines.push({ ...line, after: '—', group: 'unread' }); continue; }
+    const closure = String(x.closureRequestStatus || x.details?.['حالة طلب الإغلاق']);
+    j.lines.push({ ...line, after: closure, group: groupOf(closure) });
     const c = changeFor(s, { closure, reason: String(x.centerReason || x.details?.['سبب الإعادة'] || ''), flowId: digits(String(x.closureOrderNumber || x.details?.['رقم أمر الإغلاق'] || '')).replace(/\D/g, '') });
     if (c) j.changes.push(c);
   }
   const refer = j.changes.filter(c => c.how === 'refer'), w = await write(j.changes, t => { j.step = t; });
+  settle(j, w, refer);
   j.state = 'done';
-  j.prompt = [`فحصت (${numbers.length}) رخصة من صفحة الإغلاق في المركز، وتغيّرت حالة (${w.written}) في راصد.`, `• أُغلق طلبها (مقبول): ${count['مقبول']}`, `• معادة: ${count['مرفوض']}`, `• ما زالت لدى الجهة المشرفة: ${count.supervisor}`, `• ما زالت لدى الجهة المالكة: ${count.owner}`, ...(count.other ? [`• لدى جهة أخرى: ${count.other}`] : []),
+  const n = (...k: Group[]) => j.lines.filter(l => k.includes(l.group)).length;
+  j.prompt = [`فحصت (${numbers.length}) رخصة من صفحة الإغلاق في المركز، وتغيّرت حالة (${w.written}) في راصد.`, `• أُغلقت أو قُبل إغلاقها: ${n('closed')}`, `• معادة إلى المقاول: ${n('returned')}`, `• انتقلت إلى جهة أخرى: ${n('elsewhere')}`, `• باقية بانتظارنا: ${n('supervisor', 'owner', 'refer')}`, '', 'التوزيع على الإدارات:', ...distribution(j.lines),
     ...(unread.length ? [`\nلم أتمكن من قراءتها ولم أغيرها (${unread.length}): ${unread.slice(0, 20).join('، ')}${unread.length > 20 ? '…' : ''}`] : []), ...tail(w, refer)].join('\n');
 }
+
+/** After saving: a change that was refused or left for a referral is listed as such, not as done. */
+function settle(j: Job, w: { failed: string[] }, refer: Change[]) {
+  const failed = new Set(w.failed), left = new Set(refer.map(c => c.saved.number));
+  j.lines = j.lines.map(l => failed.has(l.number) ? { ...l, group: 'failed' } : left.has(l.number) ? { ...l, group: 'refer' } : l);
+}
+const lineOf = (c: Change): Line => ({ number: c.saved.number, department: departmentOf(c.saved.dependency, c.saved.department), before: (c.closure ? c.saved.closure : c.saved.license_status) || '—', after: c.closure || c.license || '—', group: c.closure ? groupOf(c.closure) : 'licence' });
 
 const SECTIONS = [['licenses', 'التراخيص'], ['managementRequests', 'طلبات إدارة التراخيص']] as const;
 type Listed = { n?: string; s?: string; i?: string; d?: string; r?: string };
@@ -158,6 +193,11 @@ export function shagmoomUpdateRoutes(app: FastifyInstance, requireCenter: () => 
     return { ...show(j), prompt: kind === 'closure' ? 'بدأت أفحص رخص صفحة الإغلاق في المركز.' : 'بدأت التحديث الشامل: أقرأ أقسام ميزة 11 من المركز ثم أقارنها مع راصد. لا أحفظ شيئًا قبل موافقتك.' };
   });
   app.get('/update', async () => job ? show(job) : { ok: true, state: 'none', prompt: 'ما فيه تحديث يعمل الآن.' });
+  app.get('/update/report.pdf', async (_request, reply) => {
+    if (job?.state !== 'done' || !job.lines.length) throw fail('ما فيه تقرير تحديث جاهز. أرسل «حدث رخص الإغلاق».', 404);
+    await audit('update.report');
+    return reply.type('application/pdf').send(await pdf(reportHtml(job.kind === 'closure' ? 'نتيجة تحديث رخص الإغلاق' : 'نتيجة التحديث الشامل', job.lines)));
+  });
   app.post('/update/apply', async request => {
     const { id } = parse(z.object({ id: z.string().uuid() }).strict(), request.body), j = job;
     if (!j || j.id !== id) throw fail('انتهى هذا التحديث. ابدأه من جديد.', 404);
@@ -166,7 +206,8 @@ export function shagmoomUpdateRoutes(app: FastifyInstance, requireCenter: () => 
     await audit('update.all.apply', String(j.changes.length));
     run(j, async () => {
       const refer = j.changes.filter(c => c.how === 'refer'), w = await write(j.changes, t => { j.step = t; });
-      j.state = 'done'; j.prompt = [`اكتمل التحديث الشامل. حفظت (${w.written}) تغييرًا في راصد.`, ...tail(w, refer)].join('\n');
+      j.lines = j.changes.map(lineOf); settle(j, w, refer);
+      j.state = 'done'; j.prompt = [`اكتمل التحديث الشامل. حفظت (${w.written}) تغييرًا في راصد.`, '', 'التوزيع على الإدارات:', ...distribution(j.lines), ...tail(w, refer)].join('\n');
     });
     return { ...show(j), prompt: 'بدأت الحفظ في راصد. أبلغك إذا انتهيت.' };
   });

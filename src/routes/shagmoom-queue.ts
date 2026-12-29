@@ -1,14 +1,15 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { audit, parse, store } from './shagmoom-common.js';
-import { DEPARTMENTS, esc, norm, pdf, today } from './shagmoom-referral.js';
+import { DEPARTMENTS, esc, licenceLink, norm, pdf, today } from './shagmoom-referral.js';
 
 // The statement of the page «إغلاق التراخيص | مطور»: the same licences and the same rules as its table
 // (rasid v35.70), read from Rasid's database. It needs no Center session.
 type Item = { number: string; stage: 'owner' | 'supervisor'; department: string; contractor: string; street: string; closure: string; ends: number | null };
 const OWNER = norm('تحت معالجة الجهة المالكة'), SUPERVISOR = ['تحت معالجة الجهة المشرفة', 'تحت معالجة الجهة الإشرافية'].map(norm);
 const HOUR = 3_600_000, DAY = 24 * HOUR;
-const OTHER = 'بلا إدارة فرعية', OUTSIDE = 'غير تابعة';
+export const OTHER = 'بلا إدارة فرعية', OUTSIDE = 'غير تابعة';
+export const departmentOf = (dependency: unknown, department: unknown): string => norm(dependency) === norm('غير تابع') ? OUTSIDE : DEPARTMENTS.find(d => norm(d) === norm(department)) ?? OTHER;
 
 const filters = z.object({ department: z.enum(DEPARTMENTS).optional(), stage: z.enum(['owner', 'supervisor']).optional(), due: z.enum(['late', 'within']).optional(), days: z.coerce.number().int().min(1).max(60).default(3) }).strict();
 type Filters = z.infer<typeof filters>;
@@ -25,8 +26,8 @@ async function load() {
   for (const r of rows) {
     const status = norm(r.closure_status), stage = status === OWNER ? 'owner' : SUPERVISOR.includes(status) ? 'supervisor' : null;
     if (!stage) continue;
-    const known = DEPARTMENTS.find(d => norm(d) === norm(r.department)), ends = new Date(r.deadline ?? '').getTime();
-    items.push({ number: String(r.license_number), stage, department: norm(r.dependency) === norm('غير تابع') ? OUTSIDE : known ?? OTHER, contractor: String(r.contractor ?? '').trim(), street: String(r.street ?? '').trim(), closure: String(r.closure_number ?? '').trim(),
+    const ends = new Date(r.deadline ?? '').getTime();
+    items.push({ number: String(r.license_number), stage, department: departmentOf(r.dependency, r.department), contractor: String(r.contractor ?? '').trim(), street: String(r.street ?? '').trim(), closure: String(r.closure_number ?? '').trim(),
       // As on the page: only the supervising body has a processing deadline.
       ends: stage === 'supervisor' && Number.isFinite(ends) ? ends : null });
     updated = Math.max(updated, new Date(r.updated_at ?? 0).getTime() || 0);
@@ -72,7 +73,7 @@ export function shagmoomQueueRoutes(app: FastifyInstance) {
   });
   app.get('/closure-queue.pdf', async (request, reply) => {
     const f = parse(filters, request.query), now = Date.now(), list = (await load()).items.filter(match(f, now));
-    const cells = (i: Item, n: number) => [n + 1, i.number, i.closure, i.contractor, i.street, i.department, i.stage === 'owner' ? 'الجهة المالكة' : 'الجهة المشرفة', i.stage === 'owner' ? '—' : left(i.ends, now)].map(v => `<td>${esc(String(v)) || '—'}</td>`).join('');
+    const cells = (i: Item, n: number) => [n + 1, i.number, i.closure, i.contractor, i.street, i.department, i.stage === 'owner' ? 'الجهة المالكة' : 'الجهة المشرفة', i.stage === 'owner' ? '—' : left(i.ends, now)].map((v, c) => `<td>${c === 1 ? licenceLink(i.number) : esc(String(v)) || '—'}</td>`).join('');
     const head = ['#', 'رقم الرخصة', 'رقم طلب الإغلاق', 'اسم المقاول', 'الشارع', 'الإدارة', 'المرحلة', 'المهلة'].map(h => `<th>${h}</th>`).join(''), widths = [4, 9, 10, 26, 18, 12, 9, 12].map(w => `<col style="width:${w}%">`).join('');
     return reply.type('application/pdf').send(await pdf(`<section><h1>${esc(title(f))}</h1><p>العدد: ${list.length} — ${today()}</p><table><colgroup>${widths}</colgroup><thead><tr>${head}</tr></thead><tbody>${list.map((i, n) => `<tr>${cells(i, n)}</tr>`).join('')}</tbody></table></section>`));
   });
