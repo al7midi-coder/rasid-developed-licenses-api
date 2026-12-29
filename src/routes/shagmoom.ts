@@ -7,6 +7,8 @@ import { decisionAccess, shagmoomClosureRoutes } from './shagmoom-closure.js';
 import { shagmoomFileRoutes } from './shagmoom-files.js';
 import { shagmoomQueueRoutes } from './shagmoom-queue.js';
 import { shagmoomReferralRoutes } from './shagmoom-referral.js';
+import { shagmoomLearningRoutes } from './shagmoom-learning.js';
+import { shagmoomUpdateRoutes } from './shagmoom-update.js';
 import { audit, describeSaved, digits, fail, parse, rasidRead, savedLicense, selfCheck } from './shagmoom-common.js';
 
 // Gateway for Shagmoom, the MADAR agent. A fixed list of named operations: it cannot forward an
@@ -123,6 +125,8 @@ export async function shagmoomRoutes(app: FastifyInstance) {
   shagmoomReferralRoutes(app, requireCenter, useCenter);
   shagmoomQueueRoutes(app);
   shagmoomFileRoutes(app);
+  shagmoomUpdateRoutes(app, requireCenter);
+  shagmoomLearningRoutes(app);
 
   app.get('/login', async () => {
     const now = await centerStatus();

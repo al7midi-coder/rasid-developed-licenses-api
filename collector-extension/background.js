@@ -4368,6 +4368,26 @@ async function closeFeature11Tab_(){
   if(id)await chrome.tabs.remove(id).catch(()=>{});
   return {ok:true};
 }
+// One section of feature 11 as a short status list (Shagmoom's comprehensive update). One section per message keeps each
+// run well under Chrome's five-minute limit for a single extension event.
+async function listFeature11Section_(section){
+  if(feature11Running)return {ok:false,error:'التحديث الشامل قيد التشغيل بالفعل.'};
+  feature11Running=true;let tab=null;
+  const read=async()=>{
+    await primeFeature11DevelopedLicensesContext_(tab.id);
+    const r=await chrome.scripting.executeScript({target:{tabId:tab.id,allFrames:false},world:'MAIN',args:[String(section||'')],
+      func:async key=>{try{return await window.__RASID_FEATURE11_LIST__(key);}catch(e){return {ok:false,error:String(e?.message||e)};}}});
+    return r?.[0]?.result||{ok:false,error:'لا توجد نتيجة من تبويب المركز.'};
+  };
+  try{
+    tab=await createDedicatedCenterTab_('feature11-list',{active:false});
+    if(!await waitFeature11Ready_(tab.id,15000))throw new Error('لم يجهز تبويب المركز خلال الوقت المتاح.');
+    let r=await read();
+    if(!r.ok&&r.errorClass==='auth')r=await read();
+    return r;
+  }catch(e){return {ok:false,error:String(e?.message||e)};}
+  finally{feature11Running=false;if(tab?.id)chrome.tabs.remove(tab.id).catch(()=>{});}
+}
 async function waitFeature11Ready_(tabId,timeoutMs=15000){
   const started=Date.now();
   while(Date.now()-started<timeoutMs){
@@ -4718,7 +4738,7 @@ const BACKGROUND_MESSAGE_TYPES=new Set([
   'DB_COUNT','DB_EXPORT','DB_EXPORT_CHUNK','DB_EXPORT_META','DB_GET_PROGRESS','DB_PLAN_PAGE','DB_SAVE_CURRENT_PROGRESS',
   'DB_SAVE_DETAILS','DB_SAVE_PROGRESS','DB_SAVE_ROWS','DIRECT_API_EVENT','DIRECT_API_RESET_RUN','DIRECT_API_STATUS',
   'DOWNLOAD_SNAPSHOT','DURABLE_WORKER_PROGRESS','EMERGENCY_COLLECTOR_START','EMERGENCY_COLLECTOR_STATUS',
-  'FAST_API_TEST_LAST','FAST_API_TEST_RUN','FEATURE11_START','FEATURE11_FETCH_ATTACHMENTS','FEATURE11_CLOSE_TAB','FEATURE11_LIVE_PROGRESS',
+  'FAST_API_TEST_LAST','FAST_API_TEST_RUN','FEATURE11_START','FEATURE11_LIST','FEATURE11_FETCH_ATTACHMENTS','FEATURE11_CLOSE_TAB','FEATURE11_LIVE_PROGRESS',
   'FULL_LICENSE_COLLECTOR_START','FULL_LICENSE_COLLECTOR_STATUS',
   'GET_CONTEXT_TAB_ID','GS_API_COMPAT','GS_REPAIR_CHUNK','GS_REPAIR_DUPLICATES','GS_REPAIR_DUPLICATES_ONE',
   'GS_REPAIR_SAVE_STATE','GS_REPAIR_SCHEMA','GS_REPAIR_STATUS','GS_SYNC_ALL','GS_SYNC_PAGE','GS_SYNC_STATUS','GS_TEST',
@@ -4775,6 +4795,7 @@ chrome.runtime.onMessage.addListener((msg,sender,sendResponse)=>{
   else if(msg.type==='FULL_LICENSE_COLLECTOR_START'){sendResponse(await startFullLicenseCollector_(sender,msg));}
   else if(msg.type==='FULL_LICENSE_COLLECTOR_STATUS'){const requested=String(msg.jobId||''),hasRequested=Boolean(requested&&platformCollectorSessions.has(requested)),hasFeature5=[...platformCollectorSessions.values()].some(x=>x?.fullCollection&&x?.feature5);if(!hasRequested&&!hasFeature5)await restoreProcessingState_();const selected=selectFeature5StatusJob_(platformCollectorSessions,requested),state=selected?.[1]||null;if(state)await applyJobLiveness_(state);if(state)await reconcileFeature5ParentFromCheckpoint_(String(selected?.[0]||requested||''),state);sendResponse({ok:true,jobId:String(selected?.[0]||requested||''),state});}
   else if(msg.type==='FEATURE11_START'){sendResponse(await startFeature11Update_(sender));}
+  else if(msg.type==='FEATURE11_LIST'){sendResponse(await listFeature11Section_(msg.section));}
   else if(msg.type==='FEATURE11_FETCH_ATTACHMENTS'){sendResponse(await fetchFeature11AttachmentsBatch_(msg.items));}
   else if(msg.type==='FEATURE11_CLOSE_TAB'){sendResponse(await closeFeature11Tab_());}
   else if(msg.type==='FEATURE11_LIVE_PROGRESS'){

@@ -62,6 +62,14 @@ export function shagmoomQueueRoutes(app: FastifyInstance) {
     const { items, updated } = await load(), { list, prompt } = statement(items, f, updated, now);
     return { ok: true, total: list.length, prompt, rows: list.slice(0, 40).map(i => ({ licenseNumber: i.number, department: i.department, contractor: i.contractor, street: i.street, left: i.stage === 'owner' ? 'لدى الجهة المالكة' : left(i.ends, now) })) };
   });
+  // «تحت إجراءات الإغلاق» is wider than the page: it also covers requests with the consultant, the Center or the laboratory.
+  app.get('/closure-stages', async () => {
+    await audit('closure.stages');
+    const rows = (await store('closureStages')).rows as { status: string; count: number }[], groups = new Map<string, { label: string; count: number }>();
+    for (const r of rows) { const k = norm(r.status), g = groups.get(k) ?? { label: String(r.status).trim(), count: 0 }; g.count += r.count; groups.set(k, g); }
+    const list = [...groups.values()].sort((a, b) => b.count - a.count), total = list.reduce((n, g) => n + g.count, 0);
+    return { ok: true, total, prompt: [`الرخص التابعة تحت إجراءات الإغلاق في راصد: ${total}`, ...list.map(g => `• ${g.label}: ${g.count}`)].join('\n') };
+  });
   app.get('/closure-queue.pdf', async (request, reply) => {
     const f = parse(filters, request.query), now = Date.now(), list = (await load()).items.filter(match(f, now));
     const cells = (i: Item, n: number) => [n + 1, i.number, i.closure, i.contractor, i.street, i.department, i.stage === 'owner' ? 'الجهة المالكة' : 'الجهة المشرفة', i.stage === 'owner' ? '—' : left(i.ends, now)].map(v => `<td>${esc(String(v)) || '—'}</td>`).join('');
