@@ -92,7 +92,8 @@ async function fetchOnePageRaw(operation,page,attempt=1){
   return fetchOnePageRaw(operation,page,attempt+1);
 }
 
-async function fetchAllPages(operation,pageStart,onPage){
+// `keep` (0.27.109) shortens each record as it arrives and collects the pages that could not be read.
+async function fetchAllPages(operation,pageStart,onPage,keep){
   const rows=[];let total=null;let lastDebug=null;let fetchedCount=0;
   let totalPagesKnown=null; // caps how far workers will go, once any page reveals it
   let stopAtPage=null; // set the moment any worker sees hasNext:false or an empty page
@@ -131,6 +132,7 @@ async function fetchAllPages(operation,pageStart,onPage){
         }
         // a later page failing after retries shouldn't lose everything the other
         // workers already fetched — note it and move on.
+        keep?.failed.push(page);
         lastDebug={lastPage:page,stoppedReason:'page-failed',pageError:res?.error||'فشل الصفحة بعد إعادة المحاولة.'};
         continue;
       }
@@ -142,7 +144,7 @@ async function fetchAllPages(operation,pageStart,onPage){
       // items was always []. Every call "succeeded" and silently returned 0 rows.
       const body=res.payload||res.data||res.body||res;
       const items=Array.isArray(body?.data)?body.data:[];
-      rows.push(...items);
+      if(keep)rows.push(...items.map(keep.map).filter(Boolean));else rows.push(...items);
       fetchedCount+=items.length;
       maybeSetTotal(body);
       const hasNext=typeof body?.hasNext==='boolean'?body.hasNext:null;
@@ -319,6 +321,29 @@ async function fetchBatchAttachments(items){
   return out;
 }
 
+// One section as a short list of numbers and statuses, for callers that only compare statuses. It says plainly whether
+// the list is complete, so nobody treats a missing page as a missing licence.
+const words=x=>typeof x==='string'?x.trim():String(x?.descAr||x?.nameAr||'').trim();
+const SHORT={
+  licenses:x=>{const p=x?.permitDetailModel||x?.permit||x||{};const n=words(String(p.requestId||p.permitRequestNumber||''));return n?{n,s:words(p.permitStatus)||words(p.permitRequesStatus),i:String(p.id||x?.id||'')}:null;},
+  managementRequests:x=>{const n=String(x?.permitDetailModel?.requestId||'').trim(),s=words(x?.closureRequestStatusJson);return n&&s?{n,s,i:String(x.id||''),d:String(x.addedDate||''),r:words(x.returnReason).slice(0,300)}:null;}
+};
+async function listSection(key){
+  const source=SOURCES.find(s=>s.key===key),map=SHORT[key];
+  if(!source||!map)return {ok:false,error:'قسم غير معروف.'};
+  const failed=[];let read=0,total=null;
+  const keep={map,failed};
+  const {rows,error,errorClass}=await fetchAllPages(source.ops[0],source.pageStart,p=>{read=p.fetchedSoFar;const t=Number(p.pageDebug?.totalCount);if(t>0)total=t;},keep);
+  if(error)return {ok:false,error,errorClass};
+  // Pages that failed under load usually pass once the others are done.
+  for(const page of failed.splice(0)){
+    const res=await fetchOnePageRaw(source.ops[0],page),body=res?.payload,items=Array.isArray(body?.data)?body.data:null;
+    if(!res||res.ok===false||!items){failed.push(page);continue;}
+    rows.push(...items.map(map).filter(Boolean));read+=items.length;
+  }
+  return {ok:true,rows,read,total,failedPages:failed.length,complete:!failed.length&&read>0&&(total==null||read>=total)};
+}
+window.__RASID_FEATURE11_LIST__=key=>withKeepAliveLock(()=>listSection(key));
 window.__RASID_FEATURE11_RUN__=(onProgress,sourceKeys)=>withKeepAliveLock(()=>runFeature11(onProgress,sourceKeys));
 window.__RASID_FEATURE11_COLLECT_ATTACHMENTS__=collectRecordAttachments;
 window.__RASID_FEATURE11_FETCH_BATCH__=(items)=>withKeepAliveLock(()=>fetchBatchAttachments(items));
