@@ -11,11 +11,19 @@ export const parse = <T extends z.ZodTypeAny>(schema: T, data: unknown): z.infer
 };
 export const digits = (v: string) => v.replace(/[٠-٩]/g, c => String('٠١٢٣٤٥٦٧٨٩'.indexOf(c))).replace(/[۰-۹]/g, c => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(c))).replace(/\s/g, '');
 
-/** One operation on Shagmoom's memory, kept by the main API (routes/shagmoom-store.ts there). */
+/** Why the main API did not answer Shagmoom's memory, in words the owner can act on. */
+export const storeTrouble = (status: number) => status === 401 ? 'رمز API_ADMIN_TOKEN في خدمة الجامع يختلف عن رمز الخادم الرئيسي. اجعلهما متطابقين في DigitalOcean.'
+  : status === 400 || status === 404 ? 'الخادم الرئيسي يعمل بنسخة أقدم من خدمة الجامع. راجع آخر نشر له في DigitalOcean.'
+  : status === 0 ? 'الخادم الرئيسي لم يرد خلال المهلة. حاول بعد قليل.' : `الخادم الرئيسي رد بخطأ (${status}). حاول بعد قليل.`;
+const READS = ['closureQueue', 'closureStages', 'syncState', 'saved', 'list', 'get', 'learning', 'accuracy', 'hasImage', 'seen'];
+/** One operation on Shagmoom's memory, kept by the main API (routes/shagmoom-store.ts there). A read that was cut off is asked for once more. */
 export async function store(op: string, args: Record<string, unknown> = {}): Promise<any> {
-  const r = await rasid('/shagmoom-store', { op, ...args });
-  if (r.status !== 200 || !r.data?.ok) throw fail('سجل التعلم غير متاح الآن. حاول بعد قليل.', 409);
-  return r.data;
+  const timeoutMs = READS.includes(op) ? 60000 : 30000;
+  let r = await rasid('/shagmoom-store', { op, ...args }, { timeoutMs });
+  if ((r.status === 0 || r.status >= 500) && READS.includes(op)) { await new Promise(ok => setTimeout(ok, 2000)); r = await rasid('/shagmoom-store', { op, ...args }, { timeoutMs }); }
+  if (r.status === 200 && r.data?.ok) return r.data;
+  console.log(JSON.stringify({ store: 'failed', op, status: r.status }));
+  throw fail(`تعذر الوصول إلى بيانات شغموم في راصد. ${storeTrouble(r.status)}`, 409);
 }
 
 /** The server log always gets the line before the operation runs; the shared audit table gets it when reachable. */
