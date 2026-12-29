@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { ask } from '../collector/bridge.js';
+import { trimCenterTabs } from '../collector/browser.js';
+import { memory, serviceState } from './shagmoom-common.js';
 import { audit, bare, digits, fail, lookup, parse, rasid, store } from './shagmoom-common.js';
 import { DEPARTMENTS, esc, licenceLink, norm, pdf, today } from './shagmoom-referral.js';
 import { departmentOf, OTHER, OUTSIDE } from './shagmoom-queue.js';
@@ -107,20 +109,36 @@ function begin(kind: Kind) {
   return job = { id: randomUUID(), kind, state: 'running', step: '', prompt: '', at: Date.now(), changes: [], lines: [] };
 }
 
+const flowOf = (row: any) => digits(String(row?.closure_number ?? ''));
+/** A saved request settles a licence only while it waits for us or is accepted: after a return the contractor may have raised a newer one. */
+export const settles = (number: string, view: { licenseNumber?: string; closureStatus?: string }) => bare(view.licenseNumber) === bare(number) && (waiting(view.closureStatus ?? '') || decisionOf(view.closureStatus ?? '') === 'مقبول');
+
 async function refreshClosure(j: Job) {
   const queue = new Map(((await store('closureQueue')).rows as any[]).filter(r => waiting(r.closure_status)).map(r => [String(r.license_number), r])), numbers = [...queue.keys()];
   if (!numbers.length) { j.state = 'done'; j.prompt = 'ما فيه رخص في صفحة الإغلاق تحتاج تحديث.'; return; }
   const saved = await savedState(numbers), seen = new Map<string, any>(); let checked = 0;
-  for (const part of chunks(numbers, 100)) {
-    j.step = `فحصت ${checked} من ${numbers.length}`;
+  console.log(JSON.stringify({ update: 'closure', licences: numbers.length, ...memory() }));
+  // First each saved request by its own number: one small read, no Center page. The number search opens one and doubles the browser's memory.
+  const direct = numbers.filter(n => /^\d+$/.test(flowOf(queue.get(n)))), next = direct.values();
+  await Promise.all(Array.from({ length: 6 }, async () => {
+    for (const n of next) {
+      const v = await ask('collector.job.licenseView', { flowId: flowOf(queue.get(n)) }, undefined, 45000).catch(() => null);
+      if (v?.ok && settles(n, v)) seen.set(bare(n), { closureRequestStatus: v.closureStatus, centerReason: v.returnReason || v.rejectionReason, closureOrderNumber: v.flowId });
+      j.step = `قرأت ${++checked} من ${numbers.length}`;
+    }
+  }));
+  // Then a search by licence number, in small parts, only for what that does not settle; asked for twice at most.
+  const open = numbers.filter(n => !seen.has(bare(n))); checked = 0;
+  for (const part of chunks(open, 25)) {
     let left = part;
-    // As on the page: what was not read is asked for again, twice.
-    for (let i = 0; i < 3 && left.length; i++) {
-      try { for (const x of await lookup(left, true, 240000)) if (x?.found && (x.closureRequestStatus || x.details?.['حالة طلب الإغلاق'])) seen.set(bare(x.licenseNumber), x); } catch (e) { if (i === 2 && !seen.size) throw e; }
+    for (let i = 0; i < 2 && left.length; i++) {
+      j.step = `أبحث برقم الرخصة: ${checked} من ${open.length}`;
+      try { for (const x of await lookup(left, true, 240000)) if (x?.found && (x.closureRequestStatus || x.details?.['حالة طلب الإغلاق'])) seen.set(bare(x.licenseNumber), x); } catch (e) { if (i && !seen.size) throw e; }
       left = left.filter(n => !seen.has(bare(n)));
     }
-    checked += part.length;
+    checked += part.length; await trimCenterTabs();
   }
+  console.log(JSON.stringify({ update: 'closure', read: seen.size, searched: open.length, ...memory() }));
   const unread: string[] = [];
   for (const n of numbers) {
     const x = seen.get(bare(n)), s = saved.get(bare(n)), q = queue.get(n);
@@ -192,7 +210,7 @@ export function shagmoomUpdateRoutes(app: FastifyInstance, requireCenter: () => 
     const j = begin(kind); run(j, () => kind === 'closure' ? refreshClosure(j) : compareAll(j));
     return { ...show(j), prompt: kind === 'closure' ? 'بدأت أفحص رخص صفحة الإغلاق في المركز.' : 'بدأت التحديث الشامل: أقرأ أقسام ميزة 11 من المركز ثم أقارنها مع راصد. لا أحفظ شيئًا قبل موافقتك.' };
   });
-  app.get('/update', async () => job ? show(job) : { ok: true, state: 'none', prompt: 'ما فيه تحديث يعمل الآن.' });
+  app.get('/update', async () => job ? show(job) : { ok: true, state: 'none', prompt: 'ما فيه تحديث يعمل الآن. ' + serviceState() });
   app.get('/update/report.pdf', async (_request, reply) => {
     if (job?.state !== 'done' || !job.lines.length) throw fail('ما فيه تقرير تحديث جاهز. أرسل «حدث رخص الإغلاق».', 404);
     await audit('update.report');

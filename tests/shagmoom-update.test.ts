@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Line } from '../src/routes/shagmoom-update.js';
 vi.mock('../src/config.js', () => ({ config: {} }));
 vi.mock('../src/collector/bridge.js', () => ({ ask: vi.fn() }));
-const { changeFor, decisionOf, distribution, merge, reportHtml } = await import('../src/routes/shagmoom-update.js');
+const { changeFor, decisionOf, distribution, merge, reportHtml, settles } = await import('../src/routes/shagmoom-update.js');
 const S = 'تحت معالجة الجهة المشرفة', O = 'تحت معالجة الجهة المالكة';
 const saved = (o = {}) => ({ number: '2003333', id: 'x', dependency: 'تابع', department: 'المحاور الرئيسية', status: 'تحت الإجراء', closure: S, license_status: '', ...o });
 
@@ -48,4 +48,10 @@ describe('report', () => {
     for (const l of lines) expect(html).toContain(`href="https://sustaqua.com/rasid/v2-permits/view/${l.number}"`);
     expect(html).toContain('<p class="copy">2003331</p>'); expect(html).not.toContain('شركة <أ>');
   });
+});
+
+it('a saved request settles a licence only while it waits for us or is accepted', () => {
+  const v = (closureStatus: string, licenseNumber = '2003333') => settles('02003333', { licenseNumber, closureStatus });
+  expect([v(S), v(O), v('مقبول')]).toEqual([true, true, true]);
+  expect([v('معاد من قبل الجهة المشرفة'), v('تحت معالجة المركز'), v(''), v('مقبول', '2004444')]).toEqual([false, false, false, false]);
 });
