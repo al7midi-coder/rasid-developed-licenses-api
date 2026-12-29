@@ -6,7 +6,7 @@ import { pool } from '../db/pool.js';
 
 // What Shagmoom remembers: the owner's decisions and notes, and its audit trail. Only the Shagmoom
 // gateway calls this, with the admin token on every request: a site Origin is not enough here.
-const T = 'developed_licenses.agent_lessons', A = 'developed_licenses.agent_audit';
+const T = 'developed_licenses.agent_lessons', A = 'developed_licenses.agent_audit', P = 'developed_licenses.agent_phrases';
 let ready: Promise<unknown> | null = null;
 const tables = () => (ready ??= pool.query(`
   CREATE TABLE IF NOT EXISTS ${T} (
@@ -15,7 +15,8 @@ const tables = () => (ready ??= pool.query(`
     agent_recommendation text, agent_finding text, agent_confidence real, created_at timestamptz NOT NULL DEFAULT now());
   CREATE UNIQUE INDEX IF NOT EXISTS agent_lessons_history_uq ON ${T}(flow_id) WHERE source='history';
   CREATE INDEX IF NOT EXISTS agent_lessons_recent ON ${T}(created_at DESC);
-  CREATE TABLE IF NOT EXISTS ${A} (id bigserial PRIMARY KEY, actor text NOT NULL, operation text NOT NULL, target text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now())`)
+  CREATE TABLE IF NOT EXISTS ${A} (id bigserial PRIMARY KEY, actor text NOT NULL, operation text NOT NULL, target text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now());
+  CREATE TABLE IF NOT EXISTS ${P} (phrase text PRIMARY KEY, command text NOT NULL, uses int NOT NULL DEFAULT 0, created_at timestamptz NOT NULL DEFAULT now(), used_at timestamptz)`)
   .catch(e => { ready = null; throw e; }));
 
 const decision = z.enum(['accept', 'return']);
@@ -30,6 +31,12 @@ const request = z.discriminatedUnion('op', [
   z.object({ op: z.literal('seen'), flowIds: z.array(z.string().max(40)).max(200) }),
   z.object({ op: z.literal('accuracy') }),
   z.object({ op: z.literal('closureQueue') }),
+  z.object({ op: z.literal('closureStages') }),
+  z.object({ op: z.literal('phraseFind'), phrase: z.string().min(2).max(200) }),
+  z.object({ op: z.literal('phraseSave'), phrase: z.string().min(2).max(200), command: z.string().min(2).max(120) }),
+  z.object({ op: z.literal('phraseForget'), phrase: z.string().min(2).max(200) }),
+  z.object({ op: z.literal('learning') }),
+  z.object({ op: z.literal('syncState'), licenseNumbers: z.array(z.string().max(120)).min(1).max(5000) }),
   z.object({ op: z.literal('saved'), licenseNumbers: z.array(z.string().max(120)).min(1).max(2000) })
 ]);
 
@@ -65,6 +72,23 @@ export async function shagmoomStoreRoutes(app: FastifyInstance) {
           FROM developed_licenses.source_licenses s JOIN developed_licenses.licenses l ON l.license_number = s.license_number
           ORDER BY s.license_number, l.updated_at DESC) q
         WHERE closure_status LIKE '%تحت معالجة الجهة%'`)).rows };
+      // Every closure stage still open, for dependent licences: with the consultant, the Center, the laboratory and so on.
+      case 'closureStages': return { ok: true, rows: (await pool.query(`SELECT closure_request_status AS status, count(*)::int AS count FROM developed_licenses.licenses
+        WHERE TRIM(COALESCE(dependency,''))='تابع' AND (closure_request_status LIKE '%تحت معالجة%' OR closure_request_status ~ 'معاد.*(المركز|الاستشاري)') GROUP BY 1 ORDER BY 2 DESC`)).rows };
+      // The owner's own wording and the known command it stands for. Licence numbers never reach this table.
+      case 'phraseFind': return { ok: true, command: (await pool.query(`UPDATE ${P} SET uses=uses+1,used_at=now() WHERE phrase=$1 RETURNING command`, [q.phrase])).rows[0]?.command ?? null };
+      case 'phraseSave': await pool.query(`INSERT INTO ${P}(phrase,command) VALUES($1,$2) ON CONFLICT(phrase) DO UPDATE SET command=EXCLUDED.command`, [q.phrase, q.command]); return { ok: true };
+      case 'phraseForget': return { ok: true, removed: Boolean((await pool.query(`DELETE FROM ${P} WHERE phrase=$1`, [q.phrase])).rowCount) };
+      case 'learning': {
+        const [sources, phrases, total] = await Promise.all([pool.query(`SELECT source,count(*)::int AS count,max(created_at) AS latest FROM ${T} GROUP BY 1`),
+          pool.query(`SELECT phrase,command,uses FROM ${P} ORDER BY COALESCE(used_at,created_at) DESC LIMIT 15`), pool.query(`SELECT count(*)::int AS n FROM ${P}`)]);
+        return { ok: true, sources: sources.rows, phrases: phrases.rows, phraseCount: total.rows[0].n };
+      }
+      // What Rasid holds now for these licences, to compare with the Center before anything is written.
+      case 'syncState': return { ok: true, rows: (await pool.query(`
+        SELECT s.license_number AS number, l.id, COALESCE(l.dependency, s.raw_payload->>'التبعية') AS dependency, l.department, l.status, COALESCE(NULLIF(l.closure_request_status,''), s.raw_payload->>'حالة طلب الإغلاق') AS closure, s.raw_payload->>'حالة الرخصة' AS license_status
+        FROM developed_licenses.source_licenses s LEFT JOIN developed_licenses.licenses l ON l.license_number=s.license_number
+        WHERE ltrim(s.license_number,'0')=ANY($1)`, [q.licenseNumbers.map(n => n.replace(/^0+/, ''))])).rows };
       // Rasid's saved classification of these licences; old numbers are stored with or without leading zeros.
       case 'saved': return { ok: true, rows: (await pool.query(`SELECT license_number,dependency,department,status FROM developed_licenses.licenses WHERE ltrim(license_number,'0')=ANY($1)`, [q.licenseNumbers.map(n => n.replace(/^0+/, ''))])).rows };
       case 'accuracy': {
