@@ -8,6 +8,7 @@ import { runMigrations } from './db/migrate.js';
 import { authRoutes } from './routes/auth.js';
 import { notificationRoutes } from './routes/notifications.js';
 import { analysisSettingsRoutes } from './routes/analysis-settings.js';
+import { qualityLibraryRoutes } from './routes/quality-library.js';
 import { developedLicenseRoutes } from './routes/developed-licenses.js';
 import { googleSheetRoutes } from './routes/google-sheet.js';
 import { governanceRoutes } from './routes/governance.js';
@@ -69,6 +70,7 @@ await app.register(developedDatabaseAdminRoutes, { prefix: '/api/v1/developed-li
 await app.register(developedDashboardRoutes, { prefix: '/api/v1/developed-licenses' });
 await app.register(googleSheetRoutes, { prefix: '/api/v1/developed-licenses/google-sheet' });
 await app.register(governanceRoutes, { prefix: '/api/v1/developed-licenses/governance' });
+await app.register(qualityLibraryRoutes, { prefix: '/api/v1/developed-licenses/governance' });
 await app.register(encroachmentRoutes, { prefix: '/api/v1/developed-licenses/encroachments' });
 await app.register(shagmoomStoreRoutes, { prefix: '/api/v1/shagmoom-store' });
 await app.register(coordinationRoutes, { prefix: '/api/v1/coordination' });
