@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../src/config.js', () => ({ config: {} }));
-vi.mock('../src/collector/bridge.js', () => ({ ask: vi.fn() }));
+vi.mock('../src/collector/bridge.js', () => ({ ask: vi.fn(), crashCount: () => 0 }));
 const S = 'تحت معالجة الجهة المشرفة';
 const db = new Map<string, any>(); let down = 0, silent = 0; const calls: string[] = [];
 vi.mock('../src/routes/shagmoom-common.js', async original => {

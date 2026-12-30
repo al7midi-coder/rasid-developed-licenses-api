@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { ask, centerIsConnected, claim } from '../collector/bridge.js';
+import { ask, centerIsConnected, claim, keepAlive, lastRestored, whyOffline } from '../collector/bridge.js';
 import { config } from '../config.js';
 import { decisionAccess, shagmoomClosureRoutes } from './shagmoom-closure.js';
 import { shagmoomFileRoutes } from './shagmoom-files.js';
@@ -52,13 +52,17 @@ async function useCenter() {
 }
 async function centerStatus() {
   await useCenter();
-  const r = await ask('center-login', { action: 'status' }, 'center-login-response', 40000);
+  const read = () => ask('center-login', { action: 'status' }, 'center-login-response', 40000);
+  let r = await read().catch(() => null);
+  // A lost or crashed page is not a lost session: bring the page back before asking the owner to sign in again.
+  if (!r?.connected && await keepAlive()) r = await read();
+  if (!r) throw fail('المتصفح الداخلي ما رد الآن. حاول بعد دقيقة.', 409);
   return { connected: Boolean(r?.connected), expiresAt: r?.connected ? Number(r.expiresAt) || null : null };
 }
 async function requireCenter() {
-  if (!(await centerStatus()).connected) throw fail('المركز غير متصل. ابدأ الدخول من /login أولًا.', 409);
+  if (!(await centerStatus()).connected) throw fail(`المركز غير متصل. ${whyOffline() || 'ابدأ الدخول أولًا.'}`, 409);
   // The Center page still shows its login screen for a few seconds after a login, and fetches read that as "not signed in".
-  const settle = loggedInAt + 12000 - Date.now();
+  const settle = Math.max(loggedInAt, lastRestored()) + 12000 - Date.now();
   if (settle > 0) await new Promise(r => setTimeout(r, settle));
 }
 
@@ -130,7 +134,7 @@ export async function shagmoomRoutes(app: FastifyInstance) {
 
   app.get('/login', async () => {
     const now = await centerStatus();
-    return now.connected ? connected(now.expiresAt, true) : { ok: true, step: 'choose_method', next: 'POST /login/start', methods: METHODS, prompt: ASK_METHOD };
+    return now.connected ? connected(now.expiresAt, true) : { ok: true, step: 'choose_method', next: 'POST /login/start', methods: METHODS, prompt: [whyOffline(), ASK_METHOD].filter(Boolean).join('\n\n') };
   });
 
   app.post('/login/start', async request => {

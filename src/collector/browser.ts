@@ -103,16 +103,64 @@ async function launch(onMessage: (m: unknown) => void): Promise<Handle> {
   } catch (e) { await context.close().catch(() => {}); throw e; }
 }
 
-export async function getRelay(onMessage: (m: unknown) => void, onLost: () => void): Promise<Handle> {
+export async function getRelay(onMessage: (m: unknown) => void, onLost: () => void, onTabCrash: () => void = () => {}): Promise<Handle> {
   if (!current) {
     const started = launch(onMessage);
     current = started;
     started.then(h => {
       const lost = () => { if (current === started) { current = null; h.context.close().catch(() => {}); onLost(); } };
       h.context.on('close', lost); h.page.on('close', lost); h.page.on('crash', lost);
+      const watch = (p: any) => { if (p !== h.page) p.on('crash', () => { crashed.add(p); onTabCrash(); }); };
+      h.context.pages().forEach(watch); h.context.on('page', watch);
     }, () => { if (current === started) current = null; });
   }
   return current;
+}
+
+const crashed = new WeakSet<object>();
+const within = <T>(work: Promise<T>, ms: number): Promise<T | null> => Promise.race([work.catch(() => null), new Promise<null>(r => setTimeout(() => r(null), ms))]);
+
+/** Runs in the Center page: renews a session about to run out through the Center's own refresh address, exactly as its pages do. */
+async function renewInPage(earlyMs: number): Promise<'alive' | 'ended' | 'none' | 'retry'> {
+  const A = 'logged-in-user-access-token', R = 'logged-in-user-refresh-token';
+  const read = (t: string) => { const b = t.split('.')[1]!.replace(/-/g, '+').replace(/_/g, '/'); return JSON.parse(decodeURIComponent(escape(atob(b + '='.repeat((4 - b.length % 4) % 4))))); };
+  const left = (t: string) => { try { return Number(read(t).exp) * 1000 - Date.now(); } catch { return 0; } };
+  const access = localStorage.getItem(A) || '', refresh = localStorage.getItem(R) || '';
+  if (!access && !refresh) return 'none';
+  if (left(access) > earlyMs) return 'alive';
+  if (!refresh) return left(access) > 0 ? 'alive' : 'ended';
+  try {
+    const r = await fetch('/gateway/idm-main-be/auth/refreshtoken', { credentials: 'include', headers: { 'X-Authorization': refresh } });
+    if (r.status === 401 || r.status === 416) {
+      if (left(access) > 0) return 'alive'; // still usable for its last minutes
+      // The Collector takes a leftover renewal token for a live session, so a refused one must go.
+      localStorage.removeItem(A); localStorage.removeItem(R); return 'ended';
+    }
+    const j: any = r.ok ? await r.json().catch(() => null) : null, token = String(j?.token || '').replace(/^Bearer /i, '');
+    if (left(token) <= 0) return 'retry';
+    localStorage.setItem(A, token); localStorage.setItem('logged-in-user-parsed-token', JSON.stringify(read(token)));
+    if (j.refreshToken) localStorage.setItem(R, String(j.refreshToken));
+    return 'alive';
+  } catch { return 'retry'; }
+}
+
+/** Keeps a signed-in session usable: replaces a Center page that crashed or was lost, and renews the session before it runs out. Never signs in. */
+export async function keepCenter(onMessage: (m: unknown) => void, onLost: () => void, onTabCrash: () => void, earlyMs = 10 * 60 * 1000): Promise<'alive' | 'ended' | 'none' | 'retry'> {
+  const { context } = await getRelay(onMessage, onLost, onTabCrash);
+  let state: 'alive' | 'ended' | 'none' | 'retry' | null = null;
+  for (const p of context.pages().filter((x: any) => CENTER.test(x.url())).reverse()) {
+    const r = crashed.has(p) ? null : await within<any>(p.evaluate(renewInPage, earlyMs), 25000);
+    if (r === null) { await within(p.close(), 5000); continue; }
+    if (r !== 'none') return r;
+    state = r;
+  }
+  if (state) return state;
+  // No page left, but the browser's own profile still holds the session.
+  const page = await context.newPage();
+  await page.goto('https://es.ripc.gov.sa/ripc-main/#/registration/main', { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+  const r = CENTER.test(page.url()) ? await within<any>(page.evaluate(renewInPage, earlyMs), 25000) : null;
+  if (r === null) { await within(page.close(), 5000); return 'retry'; }
+  return r;
 }
 
 /** The extension opens a fresh Center tab per login step; keep only the newest one afterwards. */
