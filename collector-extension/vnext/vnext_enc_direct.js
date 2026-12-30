@@ -7,7 +7,7 @@
   const ENC = '/gateway/encroachments-be/api', ACC = '/gateway/traffic-accidents-be/api';
   function create(d) {
     const now = d.now || (() => Date.now()), sleep = d.sleep || (ms => new Promise(r => setTimeout(r, ms)));
-    const jobs = new Map(); let seq = 0;
+    const jobs = new Map(); let seq = 0, softRenewAt = 0;
     const clean = v => String(v == null ? '' : v).trim();
     const isFatal = e => !!e && (e.fatal || e.code === 'CENTER_LOGIN_REQUIRED' || e.code === 'AUTH_TOKEN_MISSING' || e.code === 'AUTH_RENEW_TIMEOUT' || e.code === 'AUTH_RENEW_NOT_EFFECTIVE');
 
@@ -18,13 +18,23 @@
           const token = await d.token();
           const r = await d.request({ method: 'GET', url, token });
           const st = Number(r && r.status) || 0; lastStatus = st;
-          if (st === 401 || st === 403) { try { await d.onUnauthorized?.(token); } catch (e) { if (isFatal(e)) throw e; } last = new Error('AUTH_' + st); await sleep(300 * (a + 1)); continue; }
+          if (st === 401 || st === 403) {
+            // v0.27.110: the Center marks an expired session with statusCode 402 in the body. Any other 401/403 is about this one item
+            // (a report that left the account's view, or a section it may not open), so it must never end the whole fetch.
+            const expired = Number(r && r.json && r.json.statusCode) === 402;
+            // One renewal a minute is enough to rule the session out; after that a refusal is taken as it is.
+            if (!expired && (a > 0 || now() - softRenewAt < 60000)) return { ok: false, denied: true, status: st, error: 'HTTP_' + st, json: r && r.json };
+            if (!expired) softRenewAt = now();
+            try { await d.onUnauthorized?.(token); }
+            catch (e) { if (e && (e.fatal || e.code === 'CENTER_LOGIN_REQUIRED')) throw e; if (expired && isFatal(e)) throw e; if (!expired) return { ok: false, denied: true, status: st, error: 'HTTP_' + st, json: r && r.json }; }
+            last = Object.assign(new Error('AUTH_' + st), { expired }); await sleep(300 * (a + 1)); continue;
+          }
           if (st === 0 || st === 429 || st >= 500) { last = new Error('HTTP_' + st); await sleep(Math.min(6000, 500 * Math.pow(2, a))); continue; }
           if (st !== 200) return { ok: false, status: st, error: 'HTTP_' + st, json: r && r.json };
           return { ok: true, status: st, json: r.json };
         } catch (e) { if (isFatal(e)) throw e; last = e; await sleep(Math.min(6000, 500 * Math.pow(2, a))); }
       }
-      return { ok: false, status: lastStatus, error: String(last && last.message || 'API error') };
+      return { ok: false, status: lastStatus, expired: Boolean(last && last.expired), error: String(last && last.message || 'API error') };
     }
     async function pool(items, n, fn) { let i = 0; async function w() { while (i < items.length) { const my = i++; await fn(items[my], my); } } await Promise.all(Array.from({ length: Math.min(n, items.length) }, w)); }
     const q = o => new URLSearchParams(o).toString();
@@ -86,17 +96,31 @@
       }
     };
 
+    const LOGIN = 'انتهت جلسة المركز. سجّل الدخول إلى المركز ثم أعد التحديث، ويكمل من حيث توقف.';
+    const NAMES = { f8: 'التعديات', f9: 'الحوادث المرورية' };
+    /** Why a fetch stopped, in words for the user instead of a code. */
+    function reason(F, e) {
+      const m = String(e && e.message || e || ''), c = String(e && e.code || '');
+      if (/CENTER_LOGIN|AUTH_TOKEN_MISSING|AUTH_RENEW/.test(c + ' ' + m)) return LOGIN;
+      if (c === 'DENIED') return 'المركز لم يسمح لحسابك بفتح قسم ' + NAMES[F.key] + '. تأكد من صلاحية الحساب المتصل.';
+      if (/HTTP_(0|429|5\d\d)|network|fetch|timeout/i.test(m)) return 'المركز لا يستجيب الآن في قسم ' + NAMES[F.key] + '. أعد المحاولة بعد قليل، ويكمل من حيث توقف.';
+      return 'توقف جلب ' + NAMES[F.key] + ' (' + m.slice(0, 80) + '). أعد المحاولة.';
+    }
+    // Details read before a fetch stopped, kept half an hour so the next one does not read them again.
+    const KEEP_MS = 30 * 60 * 1000, kept = new Map();
     async function run(F, st) {
+      const prev = kept.get(F.key), ready = prev && now() - prev.at < KEEP_MS ? prev.records : new Map(), good = new Map(); kept.delete(F.key); let refusedInARow = 0;
       try {
         const sl = await call(F.statusUrl, 4);
-        if (!sl.ok) throw Object.assign(new Error(sl.error || 'تعذر تجهيز صلاحية API'), { code: sl.status === 401 || sl.status === 403 ? 'CENTER_LOGIN_REQUIRED' : 'API' });
+        // Only the list of status names: every report carries its own, so the fetch goes on without it.
+        if (!sl.ok) { if (sl.expired) throw Object.assign(new Error(sl.error), { code: 'CENTER_LOGIN_REQUIRED' }); st.errors.push({ phase: 'statuses', error: sl.error }); }
         st.statuses = Array.isArray(sl.json && sl.json.data) ? sl.json.data : []; st.phase = F.listPhase; st.updatedAt = now();
         const map = new Map();
         for (const src of F.sources) st.list[src.key] = { total: 0, pages: 0, completedPages: 0, failedPages: 0, pageSize: src.size, uniqueReports: 0, detailsCompleted: 0 };
         await Promise.all(F.sources.map(async src => {
           let size = src.size, first = await call(src.url(1, size), 3);
           if (!first.ok && size > 8) { size = 8; first = await call(src.url(1, size), 3); }
-          if (!first.ok) throw Object.assign(new Error(first.error || ('تعذر جلب ' + src.key)), { code: first.status === 401 || first.status === 403 ? 'CENTER_LOGIN_REQUIRED' : 'API' });
+          if (!first.ok) throw Object.assign(new Error(first.error || ('تعذر جلب ' + src.key)), { code: first.denied ? 'DENIED' : first.expired ? 'CENTER_LOGIN_REQUIRED' : 'API' });
           const total = totalCount(first), pages = Math.max(1, totalPages(first) || Math.ceil(total / size) || 1), seen = new Set();
           st.list[src.key] = { total, pages, completedPages: 1, failedPages: 0, pageSize: size, uniqueReports: 0, detailsCompleted: 0 };
           const add = rows => { for (const row of rows) { const n = clean(row && row.reportNumber); if (!n) continue; seen.add(n); const old = map.get(n) || { reportNumber: n, sources: [], listRows: {} }; if (!old.sources.includes(src.key)) old.sources.push(src.key); old.listRows[src.key] = row; map.set(n, old); } st.list[src.key].uniqueReports = Math.min(total || seen.size, seen.size); };
@@ -108,24 +132,33 @@
         const records = new Array(entries.length); st.records = records;
         await pool(entries, 6, async (entry, idx) => {
           try {
+            const old = ready.get(String(entry.reportNumber));
+            if (old) { records[idx] = old; good.set(String(entry.reportNumber), old); return; }
             const r = await call(F.detailUrl(entry.reportNumber), 3);
-            if (!r.ok) throw Object.assign(new Error(r.error || 'تعذر جلب التفاصيل'), { code: r.status === 401 || r.status === 403 ? 'CENTER_LOGIN_REQUIRED' : 'API' });
-            records[idx] = F.record(entry, (r.json && r.json.data) || {});
+            if (r.denied) st.detailDenied++; refusedInARow = r.denied ? refusedInARow + 1 : 0;
+            // Ten refusals with nothing between them are not ten hidden reports: the session itself is gone.
+            if (refusedInARow >= 10) throw Object.assign(new Error(r.error), { code: 'CENTER_LOGIN_REQUIRED' });
+            if (!r.ok) throw Object.assign(new Error(r.error || 'تعذر جلب التفاصيل'), { code: r.expired ? 'CENTER_LOGIN_REQUIRED' : 'API' });
+            records[idx] = F.record(entry, (r.json && r.json.data) || {}); good.set(String(entry.reportNumber), records[idx]);
           } catch (e) {
             if (isFatal(e)) throw e;
             st.detailFailed++; records[idx] = F.fallback(entry, e && e.message || e); st.errors.push({ phase: 'detail', reportNumber: entry.reportNumber, error: String(e && e.message || e) });
           } finally { st.detailCompleted++; for (const k of entry.sources || []) if (st.list[k]) st.list[k].detailsCompleted = Math.min(Number(st.list[k].total || Infinity), Number(st.list[k].detailsCompleted || 0) + 1); st.updatedAt = now(); }
         });
         const listFailed = Object.values(st.list).reduce((a, x) => a + Number(x.failedPages || 0), 0), remaining = Math.max(Number(st.detailTotal || 0) - Number(st.detailCompleted || 0), 0);
-        st.records = records.filter(Boolean); st.phase = 'اكتمل الجلب'; st.status = (listFailed || st.detailFailed || remaining) ? 'partial' : 'completed'; st.updatedAt = now(); st.finishedAt = now();
+        st.records = records.filter(Boolean); st.phase = 'اكتمل الجلب'; st.status = (listFailed || st.detailFailed > st.detailDenied || remaining) ? 'partial' : 'completed'; st.updatedAt = now(); st.finishedAt = now();
       } catch (e) {
-        st.status = 'failed'; st.phase = e && e.code === 'CENTER_LOGIN_REQUIRED' || (e && /AUTH_TOKEN_MISSING|CENTER_LOGIN/.test(String(e.code || e.message))) ? 'سجّل الدخول إلى المركز ثم أعد المحاولة' : 'فشل الجلب';
+        for (const [k, v] of ready) if (!good.has(k)) good.set(k, v);
+        if (good.size) kept.set(F.key, { at: now(), records: good });
+        st.reason = reason(F, e); st.status = 'failed'; st.phase = st.reason;
         st.errors.push({ phase: 'fatal', error: String(e && e.message || e) }); st.updatedAt = now(); st.finishedAt = now();
       }
     }
     function view(st, withRows, offset, limit) {
       const listFailedPages = Object.values(st.list).reduce((a, x) => a + Number(x.failedPages || 0), 0), detailRemaining = Math.max(Number(st.detailTotal || 0) - Number(st.detailCompleted || 0), 0), detailSuccess = Math.max(Number(st.detailCompleted || 0) - Number(st.detailFailed || 0), 0);
-      const base = { ok: true, jobId: st.jobId, status: st.status, phase: st.phase, startedAt: st.startedAt, finishedAt: st.finishedAt || 0, updatedAt: st.updatedAt, list: st.list, uniqueReports: st.uniqueReports, detailTotal: st.detailTotal, detailCompleted: st.detailCompleted, detailSuccess, detailFailed: st.detailFailed, detailRemaining, listFailedPages, remaining: detailRemaining, unexplained: listFailedPages + st.detailFailed + detailRemaining, errors: st.errors.slice(-20), statuses: st.statuses };
+      const base = { ok: true, jobId: st.jobId, status: st.status, phase: st.phase, startedAt: st.startedAt, finishedAt: st.finishedAt || 0, updatedAt: st.updatedAt, list: st.list, uniqueReports: st.uniqueReports, detailTotal: st.detailTotal, detailCompleted: st.detailCompleted, detailSuccess, detailFailed: st.detailFailed, detailDenied: st.detailDenied, detailRemaining, listFailedPages, remaining: detailRemaining, unexplained: listFailedPages + st.detailFailed - st.detailDenied + detailRemaining, errors: st.errors.slice(-20), statuses: st.statuses };
+      // The page shows `error` when ok is false; before this it could only say that the fetch had failed.
+      if (st.status === 'failed') { base.ok = false; base.error = st.reason; }
       if (!withRows) return base;
       const all = (st.records || []).filter(Boolean), off = Number(offset || 0), rows = all.slice(off, off + Math.max(1, Math.min(1000, Number(limit || 500))));
       return { ...base, rows, total: all.length, offset: off, nextOffset: off + rows.length, done: off + rows.length >= all.length };
@@ -136,7 +169,7 @@
         async start() {
           for (const s of jobs.values()) if (s.F === F && s.status === 'running') return { ok: true, jobId: s.jobId, already: true };
           const jobId = (F.key === 'f8' ? 'ENC-' : 'ACC-') + now() + '-' + (++seq);
-          const st = { F, jobId, status: 'running', phase: 'تهيئة API', startedAt: now(), updatedAt: now(), list: {}, uniqueReports: 0, detailTotal: 0, detailCompleted: 0, detailFailed: 0, records: [], errors: [], statuses: [] };
+          const st = { F, jobId, status: 'running', phase: 'تهيئة API', startedAt: now(), updatedAt: now(), list: {}, uniqueReports: 0, detailTotal: 0, detailCompleted: 0, detailFailed: 0, detailDenied: 0, records: [], errors: [], statuses: [] };
           jobs.set(jobId, st); for (const [k, s] of jobs) if (s.F === F && k !== jobId && s.status !== 'running' && jobs.size > 3) jobs.delete(k);
           run(F, st).catch(() => { }); await sleep(20);
           return { ok: true, jobId };
@@ -157,7 +190,7 @@
       if (!n) return { ok: false, error: 'رقم البلاغ غير صالح.' };
       const metas = (Array.isArray(msg.metas) ? msg.metas : []).map(clean).filter(Boolean).slice(0, 30);
       let r; try { r = await call(F.detailUrl(n), 3); } catch (e) { return { ok: false, error: String(e && e.message || e), errorCode: e && e.code || undefined }; }
-      if (!r.ok) return { ok: false, error: r.status === 401 || r.status === 403 ? 'سجّل الدخول إلى المركز ثم أعد المحاولة.' : (r.error || 'تعذر جلب التفاصيل من المركز.'), status: r.status };
+      if (!r.ok) return { ok: false, error: r.expired ? 'سجّل الدخول إلى المركز ثم أعد المحاولة.' : r.denied ? 'المركز لا يعرض هذا البلاغ لحسابك (' + r.error + ').' : (r.error || 'تعذر جلب التفاصيل من المركز.'), status: r.status };
       const media = {};
       await pool(metas, 4, async m => { try { const o = await call(F.mediaUrl(m), 3); const v = o.ok && o.json && o.json.data && o.json.data.media; if (v) media[m] = String(v); } catch (e) { if (isFatal(e)) throw e; } });
       return { ok: true, data: (r.json && r.json.data) || {}, media };
