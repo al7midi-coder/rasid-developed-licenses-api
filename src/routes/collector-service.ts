@@ -8,6 +8,13 @@ async function authorize(request: FastifyRequest, active = true) {
   if (!await claim(email, active)) throw Object.assign(new Error('المتصفح الداخلي مستخدم الآن من حساب آخر. حاول لاحقًا أو استخدم الجامع.'), { statusCode: 409 });
 }
 
+/** Where the page stopped listening. A page that lost its place (it then sends the word «undefined») starts over from now,
+ *  instead of being refused on every try and showing the Center as disconnected until it is reloaded. */
+export const place = (query: unknown) => {
+  const q = z.object({ epoch: z.string().max(64).catch(''), after: z.coerce.number().int().min(0).nullable().catch(null) }).parse(query);
+  return q.epoch === 'undefined' || q.after === null ? { epoch: '', after: 0 } : { epoch: q.epoch, after: q.after };
+};
+
 export async function collectorServiceRoutes(app: FastifyInstance) {
   app.post('/session', async request => {
     const b = z.object({ loginId: z.string().trim().min(1).max(320), password: z.string().min(1).max(200) }).parse(request.body);
@@ -22,7 +29,7 @@ export async function collectorServiceRoutes(app: FastifyInstance) {
   });
   app.get('/bridge/events', async (request, reply) => {
     await authorize(request, keepsOwnership());
-    const q = z.object({ epoch: z.string().max(64).default(''), after: z.coerce.number().int().min(0).default(0) }).parse(request.query);
+    const q = place(request.query);
     reply.header('cache-control', 'no-store');
     return poll(q.epoch, q.after, 20000);
   });
