@@ -99,3 +99,4 @@ export function serviceState() {
   const { usedMb, limitMb } = memory(), min = Math.round((Date.now() - started) / 60000);
   return `خدمة الجامع تعمل منذ ${min < 120 ? `${min} دقيقة` : `${Math.floor(min / 60)} ساعة`}${usedMb ? `، والذاكرة ${usedMb}${limitMb ? ` من ${limitMb}` : ''} ميجابايت` : ''}.`;
 }
+export const norm = (v: unknown) => String(v ?? '').replace(/[ً-ْـ]/g, '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/\s+/g, ' ').trim();

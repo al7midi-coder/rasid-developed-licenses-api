@@ -7,63 +7,13 @@ import { memory, serviceState } from './shagmoom-common.js';
 import { audit, bare, digits, fail, lookup, parse, rasid, store } from './shagmoom-common.js';
 import { DEPARTMENTS, esc, licenceLink, norm, pdf, today } from './shagmoom-referral.js';
 import { departmentOf, OTHER, OUTSIDE } from './shagmoom-queue.js';
+import { changeFor, chunks, decisionOf, savedState, syncState, waiting, write, type Center, type Change } from './shagmoom-sync.js';
+export { changeFor, decisionOf };
 
 // Brings what Rasid holds up to date with the Center. Two jobs, one at a time:
 // - closure: the licences of the page «إغلاق التراخيص | مطور», like its button «تحديث بيانات التراخيص»;
 // - all: the licence and closure-request lists of the Collector's feature 11, compared first and written only after the owner agrees.
 // Neither one decides anything in the Center, and neither adds a licence that Rasid does not hold.
-const ACTOR = 'شغموم (تحديث من المركز)';
-export type Saved = { number: string; id: string | null; dependency: string | null; department: string | null; status: string | null; closure: string | null; license_status: string | null };
-export type Center = { closure?: string; reason?: string; flowId?: string; license?: string };
-export type Change = { saved: Saved; how: 'decision' | 'commit' | 'refer'; decision?: 'مقبول' | 'مرفوض'; closure?: string; license?: string; reason?: string; flowId?: string };
-
-/** The page's own rule (v35.77): which final decision a Center status stands for. */
-export const decisionOf = (status: string) => { const s = norm(status); return /معاد|اعاده|اعيد|مرفوض|رفض/.test(s) ? 'مرفوض' as const : /مقبول|تم القبول|مغلق/.test(s) ? 'مقبول' as const : null; };
-const waiting = (status: string) => /تحت معالجه الجهه (المالكه|المشرفه|الاشرافيه)/.test(norm(status));
-
-/** What one licence needs, or null. Pure, so the rules can be tested without a Center. */
-export function changeFor(saved: Saved, center: Center): Change | null {
-  const old = saved.closure ?? '', now = (center.closure ?? '').trim(), decided = decisionOf(now), dependent = norm(saved.dependency) === 'تابع' && Boolean(saved.id);
-  const closureMoved = Boolean(now) && norm(now) !== norm(old) && !(decided && decided === decisionOf(old));
-  if (closureMoved && dependent && decided && waiting(old)) return { saved, how: 'decision', decision: decided, closure: now, reason: center.reason, flowId: center.flowId };
-  // A licence now waiting for our side that was never referred: saving it here would mark it as referred, so the owner is told instead.
-  if (closureMoved && dependent && waiting(now) && norm(saved.status) !== 'تحت الاجراء') return { saved, how: 'refer', closure: now };
-  const lic = (center.license ?? '').trim(), had = (saved.license_status ?? '').trim();
-  // The sheet's licence status replaces Rasid's own status column, where «تحت الإجراء» means referred. An empty one stays empty while the request waits for us.
-  const licenceMoved = Boolean(lic) && norm(lic) !== norm(had) && (Boolean(had) || !waiting(now || old));
-  if (!closureMoved && !licenceMoved) return null;
-  return { saved, how: 'commit', ...(closureMoved && { closure: now }), ...(licenceMoved && { license: lic }) };
-}
-
-const chunks = <T,>(all: T[], size: number) => Array.from({ length: Math.ceil(all.length / size) }, (_, i) => all.slice(i * size, (i + 1) * size));
-async function savedState(numbers: string[]) {
-  const out = new Map<string, Saved>();
-  for (const part of chunks(numbers, 4000)) for (const r of (await store('syncState', { licenseNumbers: part })).rows as Saved[]) out.set(bare(r.number), r);
-  return out;
-}
-
-/** Writes the changes the way the Rasid page does: final decisions one by one with their history, the rest in batches. */
-async function write(changes: Change[], step: (text: string) => void) {
-  const failed: string[] = []; let written = 0, sheet = true;
-  const decisions = changes.filter(c => c.how === 'decision'), commits = changes.filter(c => c.how === 'commit'), total = decisions.length + commits.length;
-  for (const c of decisions) {
-    step(`حفظت ${written} من ${total}`);
-    let reason = c.reason?.trim() ?? '';
-    if (c.decision === 'مرفوض' && !reason && c.flowId) reason = String((await ask('collector.job.licenseView', { flowId: c.flowId }, undefined, 60000).catch(() => null))?.returnReason ?? '');
-    const r = await rasid(`/developed-licenses/exports/closure-decision-synced/${c.saved.id}`, { decision: c.decision, rejectionReason: c.decision === 'مرفوض' ? (reason || 'سبب الإعادة حسب المركز').slice(0, 500) : undefined, actor: ACTOR, centerApplied: true, centerStatus: c.closure, centerReason: reason.slice(0, 500), source: 'shagmoom' }, { timeoutMs: 95000 });
-    if (r.status === 200) { written++; if (r.data?.sheetSync?.ok === false) sheet = false; } else failed.push(c.saved.number);
-  }
-  for (const part of chunks(commits, 100)) {
-    step(`حفظت ${written} من ${total}`);
-    const rows = part.map(({ saved: s, closure, license }) => ({ licenseNumber: s.number, dependency: norm(s.dependency) === 'تابع' ? 'تابع' : 'غير تابع', department: s.department || undefined,
-      // Rasid's own status follows the licence status only where it already mirrored it.
-      internalStatus: (license && norm(s.status) === norm(s.license_status) ? license : s.status) || 'غير محال', closureRequestStatus: closure,
-      rawData: { 'رقم الرخصة': s.number, ...(closure && { 'حالة طلب الإغلاق': closure }), ...(license && { 'حالة الرخصة': license, 'حالة الرخصة السابقة': s.license_status ?? '' }), 'آخر تحديث من المركز': new Date().toISOString() } }));
-    const r = await rasid('/developed-licenses/google-sheet/commit', { rows }, { timeoutMs: 95000 });
-    if (r.status === 200) { written += part.length; if (r.data?.sheetSynced === false) sheet = false; } else failed.push(...part.map(c => c.saved.number));
-  }
-  return { written, failed, sheet };
-}
 const tail = (w: { failed: string[]; sheet: boolean }, refer: Change[]) => [
   refer.length ? `\nصارت بانتظارنا ولم تُحل بعد (${refer.length}): ${refer.slice(0, 20).map(c => c.saved.number).join('، ')}${refer.length > 20 ? '…' : ''}\nأرسل «اجلب الرخص تحت الإجراء» لأحللها وأحيلها.` : '',
   w.failed.length ? `\nتعذر حفظ (${w.failed.length}): ${w.failed.slice(0, 20).join('، ')}${w.failed.length > 20 ? '…' : ''}` : '',
@@ -210,7 +160,7 @@ export function shagmoomUpdateRoutes(app: FastifyInstance, requireCenter: () => 
     const j = begin(kind); run(j, () => kind === 'closure' ? refreshClosure(j) : compareAll(j));
     return { ...show(j), prompt: kind === 'closure' ? 'بدأت أفحص رخص صفحة الإغلاق في المركز.' : 'بدأت التحديث الشامل: أقرأ أقسام ميزة 11 من المركز ثم أقارنها مع راصد. لا أحفظ شيئًا قبل موافقتك.' };
   });
-  app.get('/update', async () => job ? show(job) : { ok: true, state: 'none', prompt: 'ما فيه تحديث يعمل الآن. ' + serviceState() });
+  app.get('/update', async () => job ? show(job) : { ok: true, state: 'none', prompt: ['ما فيه تحديث يعمل الآن.', syncState(), serviceState()].filter(Boolean).join('\n') });
   app.get('/update/report.pdf', async (_request, reply) => {
     if (job?.state !== 'done' || !job.lines.length) throw fail('ما فيه تقرير تحديث جاهز. أرسل «حدث رخص الإغلاق».', 404);
     await audit('update.report');
