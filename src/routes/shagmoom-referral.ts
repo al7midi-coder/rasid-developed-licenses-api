@@ -6,7 +6,9 @@ import { config } from '../config.js';
 import { htmlToPdf } from '../services/coordination-pdf.js';
 import { classifyByReference } from '../services/route-reference.js';
 import { buildXlsx } from '../services/simple-xlsx.js';
-import { audit, bare, fail, lookup, parse, rasid, store } from './shagmoom-common.js';
+import { audit, bare, fail, lookup, norm, parse, rasid, store } from './shagmoom-common.js';
+import { observe } from './shagmoom-sync.js';
+export { norm };
 
 // Licences under processing: fetch (feature 3), classify by department, let the owner sort the ones without
 // coordinates, then save and refer. The same rules as referFlow in the site's rasid-fetch-center.js.
@@ -17,7 +19,6 @@ type Row = { number: string; dependency: 'تابع' | 'غير تابع' | null; 
 type Gathered = { jobId: string; rows: Row[] };
 
 const LAYERS = { transport: 'transit', main: 'main', bridge: 'bridges' } as const;
-export const norm = (v: unknown) => String(v ?? '').replace(/[ً-ْـ]/g, '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/\s+/g, ' ').trim();
 const UNDER_PROCESSING = /تحت معالجه الجهه (المشرفه|الاشرافيه|المالكه)/;
 const FINISHED = ['completed', 'partial'];
 const text = (v: unknown) => { const t = v == null || typeof v === 'object' ? '' : String(v).trim(); return ['undefined', 'null', 'NaN', '-', '—'].includes(t) ? '' : t; };
@@ -32,7 +33,7 @@ let manual = new Map<string, { dependency: 'تابع' | 'غير تابع'; depar
 type Run = { state: 'running' | 'done' | 'failed' | 'unknown'; step: string; prompt: string; counts?: Record<string, number>; rows?: Row[]; at: number };
 let run: Run | null = null;
 /** Set when the licences came from the owner's own list (typed, a photo, a workbook) instead of the feature 3 fetch. */
-type List = { id: string; state: 'fetching' | 'ready' | 'failed'; total: number; done: number; missing: string[]; unverified: string[]; prompt: string };
+type List = { id: string; state: 'fetching' | 'ready' | 'failed'; total: number; done: number; missing: string[]; unverified: string[]; prompt: string; moved?: number | null };
 let list: List | null = null;
 
 const complete = (saved: any) => Boolean(saved?.stamp) && Object.keys(LAYERS).every(k => saved.scopes?.[k] && (!saved.scopes[k].enabled || saved.layers?.[LAYERS[k as keyof typeof LAYERS]]?.length));
@@ -125,7 +126,10 @@ async function search(numbers: string[], state: List) {
     const row: Row = { ...base, dependency: null, department: '', referred: known?.dependency === 'تابع' && norm(known.status) === 'تحت الاجراء' };
     return { ...row, ...decide(known, analyse(row, scopes)) };
   });
+  // What the search found is saved in Rasid too, so its counts and lists stop showing licences that are already decided.
+  const moved = await observe([...found].map(([n, x]) => ({ number: n, closure: text(x.closureRequestStatus) || text(x.details?.['حالة طلب الإغلاق']), reason: text(x.centerReason) || text(x.details?.['سبب الإعادة']), flowId: String(x.closureOrderNumber || x.details?.['رقم أمر الإغلاق'] || '').replace(/\D/g, '') })));
   if (list !== state) return;
+  state.moved = moved;
   cache = { jobId, rows: [...new Map(rows.map(r => [r.number, r])).values()].sort((a, b) => a.number.localeCompare(b.number)) };
   Object.assign(state, { state: 'ready', missing: numbers.filter(n => sure.has(n)), unverified: numbers.filter(n => !found.has(n) && !sure.has(n)) });
 }
@@ -158,6 +162,7 @@ async function gather(): Promise<Gathered> {
     // With uploaded boundaries the Collector has already analysed each licence with them; without them the reference does it here.
     Object.assign(r, decide(known, scopes ? r.dependency && { dependency: r.dependency, department: isDepartment(r.department) ? r.department : '' } : analyse(r, null)));
   }
+  void observe([...rows.values()].map(r => ({ number: r.number, closure: pick(r, 'حالة طلب الإغلاق'), flowId: pick(r, 'رقم أمر الإغلاق').replace(/\D/g, '') })));
   return cache = { jobId, rows: [...rows.values()].sort((a, b) => a.number.localeCompare(b.number)) };
 }
 /** The gathered rows with the owner's own answers on top. */
@@ -183,6 +188,8 @@ async function summary() {
         ...(before ? [`محالة من قبل: ${before}`] : []), ...(refer.length ? [`تابعة وتحت إجراءات الإغلاق ولم تُحل: ${refer.length}`] : [])];
     if (open.length && !one) lines.push(`غير معروفة التبعية: ${open.length} (بلا إحداثيات، أو تابعة وليست قرب مسار أي إدارة)`);
     lines.push(...some('غير موجودة في المركز', list.missing), ...some('ما اكتمل التحقق منها', list.unverified));
+    if (list.moved) lines.push('', one ? 'حالتها في راصد كانت قديمة، وأحدّثها الآن بالخلفية.' : `(${list.moved}) منها حالتها في راصد كانت قديمة، وأحدّثها الآن بالخلفية.`);
+    else if (list.moved === null) lines.push('', 'راصد ما رد الآن. أحدّث حالاتها فيه بالخلفية أول ما يرد.');
     return { ok: true, state: 'ready', source: 'list', version, total: rows.length, toRefer: refer.length, departments: counts, closable: ready.map(r => r.number), ownerStage: ownerStage(ready), unresolved: open.map(describe), prompt: lines.join('\n') };
   }
   const lines = [`المجلوب: ${rows.length} رخصة`, `ستُحال: ${refer.length}`, ...DEPARTMENTS.map(d => `• ${d}: ${counts[d]}`), `غير تابعة: ${rows.filter(r => r.dependency === 'غير تابع').length}`];

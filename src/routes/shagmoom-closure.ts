@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { ask } from '../collector/bridge.js';
 import { config } from '../config.js';
 import { audit, canSaveToRasid, describeSaved, digits, fail, lookup, parse, rasid, savedLicense, store } from './shagmoom-common.js';
+import { observe, saveDecision } from './shagmoom-sync.js';
 
 // Review a closure request, decide on it (the owner's PIN opens decisions for 8 hours, then each one needs a yes), and keep every decision as a lesson.
 // The Collector's own executor does the work in the Center: it re-reads the request before deciding,
@@ -19,6 +20,9 @@ const FIELDS = ['اسم المقاول', 'اسم الاستشاري', 'اسم ا
 // Refusals the Collector gives before anything is sent. Every other error may have come after the submission.
 const NOT_SENT = new Set(['UNSUPPORTED_DECISION', 'INVALID_LICENSE_NUMBER', 'REJECTION_REASON_REQUIRED', 'INVALID_ATTACHMENT', 'INVALID_CLOSURE_REQUEST_ID', 'CENTER_STATE_CHANGED', 'OWNER_REJECT_CONTRACT_MISSING', 'OWNER_ATTACHMENT_UNSUPPORTED', 'OWNER_RATINGS_REQUIRED', 'ATTACHMENT_UPLOAD_FAILED']);
 const DECISIONS = { accept: 'مقبول', return: 'مرفوض' } as const;
+const LATER = 'راصد ما رد الآن. أعيد حفظ الحالة فيه بالخلفية تلقائيًا، وما يحتاج منك شيء.';
+/** The Center has it, Rasid did not take it yet: the background keeps trying. */
+const later = (d: { licenseNumber: string; status: string; reason: string; flowId: string }) => { void observe([{ number: d.licenseNumber, closure: d.status, reason: d.reason, flowId: d.flowId }], 5000); return LATER; };
 type Decision = keyof typeof DECISIONS;
 
 const licenseNo = z.string().max(30).transform(digits).pipe(z.string().regex(/^\d{3,15}$/));
@@ -33,6 +37,7 @@ async function readLive(licenseNumber: string) {
   if (!flowId) throw fail(`الرخصة ${licenseNumber} ليس لها طلب إغلاق حاليًا.`, 404);
   const view = await readFlow(flowId);
   if (!sameNo(view.licenseNumber, licenseNumber)) throw fail('طلب الإغلاق الذي أعاده المركز لا يخص هذه الرخصة. لم يُنفذ شيء.', 409);
+  void observe([{ number: licenseNumber, closure: view.status, reason: view.previousReturnReason, flowId }]);
   return view;
 }
 async function readFlow(flowId: string) {
@@ -91,11 +96,11 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     const saved = await savedLicense(d.licenseNumber);
     if (!saved) return 'الرخصة غير محفوظة ضمن الرخص التابعة في راصد، فلم تُحدَّث حالتها هناك.';
     for (let i = 0; i < 3; i++) {
-      const r = await rasid(`/developed-licenses/exports/closure-decision-synced/${saved.id}`, { decision, rejectionReason: decision === 'مرفوض' ? d.reason || centerReason || 'سبب الإعادة حسب المركز' : undefined, actor: ACTOR, centerApplied: true, centerStatus, centerReason, source: 'shagmoom' });
+      const r = await rasid(`/developed-licenses/exports/closure-decision-synced/${saved.id}`, { decision, rejectionReason: decision === 'مرفوض' ? d.reason || centerReason || 'سبب الإعادة حسب المركز' : undefined, actor: ACTOR, centerApplied: true, centerStatus, centerReason, source: 'shagmoom' }, { timeoutMs: 95000 });
       if (r.status === 200) return r.data?.sheetSync?.ok === false ? 'تحدّثت قاعدة راصد، وتعذر تحديث شيت الجامع.' : undefined;
       if (i < 2) await new Promise(x => setTimeout(x, 2000 * (i + 1)));
     }
-    return 'نُفذ القرار في المركز، لكن تعذر تحديث قاعدة راصد. حدّث حالة الرخصة من صفحة راصد.';
+    return later(d);
   }
 
   /** The owner's acceptance is not a final decision, so it is saved the way the Rasid page saves it: status only, no closure event. */
@@ -103,9 +108,15 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
     const saved = await savedLicense(d.licenseNumber);
     if (!saved) return 'الرخصة غير محفوظة ضمن الرخص التابعة في راصد، فلم تُحدَّث حالتها هناك.';
     const internalStatus = supervisor ? 'تحت الإجراء' : 'تحت معالجة جهة أخرى', closureRequestStatus = supervisor ? d.status : 'تحت معالجة المركز', licenseNumber = String(saved.license_number);
-    const r = await rasid('/developed-licenses/google-sheet/commit', { rows: [{ licenseNumber, dependency: 'تابع', department: saved.department || undefined, internalStatus, closureRequestStatus, rawData: { 'رقم الرخصة': licenseNumber, 'حالة طلب الإغلاق': closureRequestStatus, 'الحالة': internalStatus } }] }, { timeoutMs: 60000 });
-    if (r.status !== 200) return 'نُفذ القرار في المركز، لكن تعذر تحديث قاعدة راصد. حدّث حالة الرخصة من صفحة راصد.';
-    return r.data?.sheetSynced === false ? 'تحدّثت قاعدة راصد، وتعذر تحديث شيت الجامع.' : undefined;
+    const rows = [{ licenseNumber, dependency: 'تابع', department: saved.department || undefined, internalStatus, closureRequestStatus, rawData: { 'رقم الرخصة': licenseNumber, 'حالة طلب الإغلاق': closureRequestStatus, 'الحالة': internalStatus } }];
+    for (let i = 0; i < 3; i++) {
+      const r = await rasid('/developed-licenses/google-sheet/commit', { rows }, { timeoutMs: 95000 });
+      if (r.status !== 200) console.log(JSON.stringify({ sync: 'forward refused', status: r.status, message: String(r.data?.message ?? '').slice(0, 200) }));
+      // Rasid stores before it waits for the sheet, so a cut-off answer may still have been saved.
+      if (r.status !== 200 && (await savedLicense(licenseNumber).catch(() => null))?.closure_request_status !== closureRequestStatus) { await new Promise(x => setTimeout(x, 2000 * (i + 1))); continue; }
+      return r.status !== 200 || r.data?.sheetSynced === false ? 'تحدّثت قاعدة راصد، وتعذر تحديث شيت الجامع.' : undefined;
+    }
+    return later(d);
   }
 
   async function execute(d: Pending) {
@@ -118,7 +129,7 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
         // Already with the Center before we sent anything: report it, and never call a return done.
         if (r.alreadyApplied) { d.state = 'failed'; d.prompt = `الرخصة ${d.licenseNumber} حالتها الآن «${d.status}». لم أنفذ قرارًا جديدًا.`; return; }
         d.state = 'done'; d.prompt = `تم قبول طلب الرخصة ${d.licenseNumber} من الجهة المالكة وإحالته. حالته الآن «${d.status}»، ولم تُغلق الرخصة بعد.`;
-        d.warning = await saveForwarded(d, SUPERVISOR.test(d.status)).catch(() => 'نُفذ القرار في المركز، لكن تعذر تحديث قاعدة راصد.');
+        d.warning = await saveDecision(d.licenseNumber, () => saveForwarded(d, SUPERVISOR.test(d.status))).catch(() => later(d));
         return;
       }
       if (!r?.ok || !['مقبول', 'مرفوض'].includes(actual)) {
@@ -133,11 +144,12 @@ export async function shagmoomClosureRoutes(app: FastifyInstance, requireCenter:
       const changedByOthers = Boolean(r.reconciled);
       d.prompt = changedByOthers ? `الرخصة ${d.licenseNumber} كان عليها قرار في المركز من قبل: «${d.status}». لم أنفذ قرارًا جديدًا.`
         : d.decision === 'accept' ? `تم قبول طلب إغلاق الرخصة ${d.licenseNumber}.` : `تمت إعادة طلب إغلاق الرخصة ${d.licenseNumber}. السبب: ${d.reason}`;
-      d.warning = await saveToRasid(d, actual, d.status, String(r.centerReason || '')).catch(() => 'نُفذ القرار في المركز، لكن تعذر تحديث قاعدة راصد.');
+      d.warning = await saveDecision(d.licenseNumber, () => saveToRasid(d, actual, d.status, String(r.centerReason || ''))).catch(() => later(d));
       if (!changedByOthers) await saveLesson({ source: 'decision', licenseNumber: d.licenseNumber, flowId: d.flowId, decision: d.decision, reason: d.reason, note: d.note, imageCodes: d.imageCodes, opinion: d.opinion }).catch(() => { d.warning = [d.warning, 'لم يُحفظ القرار في سجل التعلم.'].filter(Boolean).join(' '); });
     } catch {
       d.state = 'unknown'; d.prompt = `انقطع الاتصال أثناء التنفيذ ولم أتأكد من النتيجة. راجع الرخصة ${d.licenseNumber} قبل أي محاولة ثانية.`;
     } finally {
+      if (d.state !== 'done') void observe([{ number: d.licenseNumber, closure: d.status, flowId: d.flowId }]);
       await audit(`closure.${d.state}`, `${d.licenseNumber}:${d.decision}`).catch(() => {});
     }
   }
