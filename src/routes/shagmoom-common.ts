@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { readFileSync } from 'node:fs';
-import { ask } from '../collector/bridge.js';
+import { ask, crashCount } from '../collector/bridge.js';
 import { config } from '../config.js';
 
 // 4xx only: DigitalOcean replaces the body of 5xx replies, which would hide the reason.
@@ -97,6 +97,6 @@ const started = Date.now();
 /** For the owner: a service that restarted a few minutes ago has lost the Center session, and near its limit it will do so again. */
 export function serviceState() {
   const { usedMb, limitMb } = memory(), min = Math.round((Date.now() - started) / 60000);
-  return `خدمة الجامع تعمل منذ ${min < 120 ? `${min} دقيقة` : `${Math.floor(min / 60)} ساعة`}${usedMb ? `، والذاكرة ${usedMb}${limitMb ? ` من ${limitMb}` : ''} ميجابايت` : ''}.`;
+  return `خدمة الجامع تعمل منذ ${min < 120 ? `${min} دقيقة` : `${Math.floor(min / 60)} ساعة`}${usedMb ? `، والذاكرة ${usedMb}${limitMb ? ` من ${limitMb}` : ''} ميجابايت` : ''}${crashCount() ? `، وتعطل متصفحها ${crashCount()} مرة` : ''}.`;
 }
 export const norm = (v: unknown) => String(v ?? '').replace(/[ً-ْـ]/g, '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/\s+/g, ' ').trim();

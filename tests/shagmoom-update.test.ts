@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Line } from '../src/routes/shagmoom-update.js';
 vi.mock('../src/config.js', () => ({ config: {} }));
-vi.mock('../src/collector/bridge.js', () => ({ ask: vi.fn() }));
+vi.mock('../src/collector/bridge.js', () => ({ ask: vi.fn(), crashCount: () => 0 }));
 const { changeFor, decisionOf, distribution, merge, reportHtml, settles } = await import('../src/routes/shagmoom-update.js');
 const S = 'تحت معالجة الجهة المشرفة', O = 'تحت معالجة الجهة المالكة';
 const saved = (o = {}) => ({ number: '2003333', id: 'x', dependency: 'تابع', department: 'المحاور الرئيسية', status: 'تحت الإجراء', closure: S, license_status: '', ...o });
